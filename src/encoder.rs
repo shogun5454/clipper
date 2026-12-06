@@ -101,6 +101,8 @@ pub struct VideoParams {
     pub bitrate_bps: u64,
     /// NVENC rate-control lookahead in frames (0 = off).
     pub nvenc_lookahead: u32,
+    /// NVENC B-frames (0-4). Each costs ~57 MB of pinned RAM on a GTX 1050 Ti.
+    pub nvenc_bframes: u32,
 }
 
 impl Encoder {
@@ -142,14 +144,15 @@ impl Encoder {
     #[rustfmt::skip]
     pub fn codec_args(&self, p: VideoParams) -> Vec<String> {
         let b = p.bitrate_bps.to_string();
+        let bf = p.nvenc_bframes.to_string();
         let mut args = match self {
-            // `-tune hq` with 2 B-frames: better quality than `ll` at the same bitrate,
-            // since latency is irrelevant for a replay buffer. Lookahead stays off by
-            // default (nvenc_lookahead = 0): it costs GPU time that games want.
+            // `-tune hq` + B-frames (nvenc_bframes, default 2): +2 dB over `ll` on motion
+            // at the same bitrate; latency is irrelevant for a replay buffer. Lookahead
+            // stays off by default (nvenc_lookahead = 0): it costs GPU time games want.
             Encoder::Nvenc => strings(&[
                 "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "cbr",
                 "-b:v", &b, "-maxrate", &b, "-bufsize", &b, "-profile:v", "high",
-                "-bf", "2", "-rc-lookahead", &p.nvenc_lookahead.to_string(),
+                "-bf", &bf, "-rc-lookahead", &p.nvenc_lookahead.to_string(),
                 "-forced-idr", "1",
             ]),
             Encoder::Vaapi { .. } => strings(&[
@@ -395,6 +398,7 @@ mod tests {
         fps: 60,
         bitrate_bps: 20_000_000,
         nvenc_lookahead: 0,
+        nvenc_bframes: 2,
     };
 
     fn has_pair(args: &[String], k: &str, v: &str) -> bool {
@@ -434,7 +438,9 @@ mod tests {
             fps: 30,
             bitrate_bps: 12_000_000,
             nvenc_lookahead: 8,
+            nvenc_bframes: 2,
         });
+        assert!(!a.contains(&"-bf".to_string()));
         assert!(!a.contains(&"-rc-lookahead".to_string()));
         assert!(has_pair(&a, "-c:v", "h264_vaapi"));
         assert!(has_pair(&a, "-rc_mode", "CBR"));
@@ -532,6 +538,11 @@ mod tests {
             ..P
         });
         assert!(has_pair(&a, "-rc-lookahead", "16"));
+        let a = Encoder::Nvenc.codec_args(VideoParams {
+            nvenc_bframes: 0,
+            ..P
+        });
+        assert!(has_pair(&a, "-bf", "0"));
     }
 
     #[test]

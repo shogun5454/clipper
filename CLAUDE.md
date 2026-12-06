@@ -200,6 +200,9 @@ measurement.
 
 ## Config
 
+(The live list of keys is `Config` / `DEFAULT_TOML` in `config.rs`. The spec's list plus
+`nvenc_lookahead = 0` and `nvenc_bframes = 2`.)
+
 `~/.config/clipper/clipper.toml`, created with commented defaults on first run. Every
 option is documented inline. An invalid config gives a clear error naming the bad key,
 never a panic.
@@ -306,5 +309,16 @@ Record answers to open questions and any design changes here, with dates.
 - 2026-12-06: The default config file is written on first `run` (milestone 6 work pulled
   forward because doctor already promised it). A test keeps it in sync with
   `Config::default()`.
+- 2026-12-06 (user): keep **2 B-frames** by default. It's configurable as
+  `nvenc_bframes` (0-4) so a RAM-tight machine can trade quality for ~57 MB per B-frame.
+- 2026-12-06 (user): **audio follows default-device changes live.** If the default sink
+  or source changes (speakers → headphones, new mic), recording switches to the new
+  device. A restart that starts a fresh buffer is acceptable. TODO (with milestone 2):
+  first check whether pipewire-pulse makes ffmpeg's pulse input follow the default
+  (`default` / `@DEFAULT_MONITOR@`). Otherwise compare `pactl get-default-sink/-source` on
+  the 2 s housekeeping tick and restart the recorder with re-resolved sources. Explicit
+  source names in the config never follow.
+- 2026-12-06 (user): after an ffmpeg crash/restart the buffer **starts fresh**. Pre-crash
+  footage is not kept. A save right after a restart gives a shorter clip, with a notice.
 - 2026-12-06: Save sound: use the freedesktop camera-shutter if installed, else a short
   sound bundled in the binary (no extra package needed).

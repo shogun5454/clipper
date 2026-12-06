@@ -482,6 +482,7 @@ mod tests {
                 fps: 60,
                 bitrate_bps: 20_000_000,
                 nvenc_lookahead: 0,
+                nvenc_bframes: 2,
             },
             source: VideoSource::X11 {
                 input: ":0.0+0,0".into(),

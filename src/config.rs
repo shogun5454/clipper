@@ -15,6 +15,7 @@ pub struct Config {
     pub bitrate: String,
     pub encoder: EncoderPref,
     pub nvenc_lookahead: u32,
+    pub nvenc_bframes: u32,
     pub resolution: String,
     pub hotkey: String,
     pub output_dir: String,
@@ -34,6 +35,7 @@ impl Default for Config {
             bitrate: "20M".into(),
             encoder: EncoderPref::Auto,
             nvenc_lookahead: 0,
+            nvenc_bframes: 2,
             resolution: "auto".into(),
             hotkey: "Super+F10".into(),
             output_dir: "~/Videos/Clips".into(),
@@ -71,6 +73,10 @@ encoder = "auto"
 # NVIDIA only: rate-control lookahead in frames (0-32). Slightly better quality,
 # but uses GPU time that games may want. 0 = off.
 nvenc_lookahead = 0
+
+# NVIDIA only: B-frames (0-4). They improve quality on motion (2 gives about +2 dB) but
+# each one costs ~57 MB more RAM inside ffmpeg. 0 = lightest.
+nvenc_bframes = 2
 
 # Recording size: "auto" = the monitor's native resolution, or e.g. "1280x720" to scale
 # down (the scaling costs some CPU).
@@ -184,6 +190,12 @@ impl Config {
                 self.nvenc_lookahead
             );
         }
+        if self.nvenc_bframes > 4 {
+            bail!(
+                "`nvenc_bframes` must be between 0 and 4 (got {})",
+                self.nvenc_bframes
+            );
+        }
         parse_resolution(&self.resolution)
             .with_context(|| format!("`resolution` = {:?} is not valid", self.resolution))?;
         if !(0.0..=4.0).contains(&self.mic_volume) {
@@ -217,6 +229,7 @@ impl Config {
             fps: self.fps,
             bitrate_bps: self.bitrate_bps(),
             nvenc_lookahead: self.nvenc_lookahead,
+            nvenc_bframes: self.nvenc_bframes,
         }
     }
 
@@ -298,6 +311,7 @@ mod tests {
             "bitrate",
             "encoder",
             "nvenc_lookahead",
+            "nvenc_bframes",
             "resolution",
             "hotkey",
             "output_dir",
@@ -384,6 +398,7 @@ mod tests {
             ("resolution = \"1921x1080\"", "resolution"),
             ("mic_volume = 9.0", "mic_volume"),
             ("nvenc_lookahead = 64", "nvenc_lookahead"),
+            ("nvenc_bframes = 5", "nvenc_bframes"),
             ("hotkey = \"\"", "hotkey"),
         ] {
             let err = format!("{:#}", Config::parse(text).unwrap_err());
