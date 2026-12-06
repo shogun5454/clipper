@@ -124,9 +124,11 @@ measurement.
   long-lived supervisor thread.
 - env_logger is built without default features (humantime only: no regex/colour crates).
 
-- **zbus duplication:** ksni 0.3.8 uses zbus 5 (+ tokio), but notify-rust 4.19 uses zbus 6.
-  At the tray/notify milestones, pick versions that share one zbus, or send notifications
-  through zbus directly / `notify-send`. Ask the user before deciding.
+- **D-Bus (decided 2026-12-06 by the user):** `ksni = { version = "0.3.8",
+  default-features = false, features = ["async-io", "blocking"] }` plus
+  `notify-rust = { version = "=4.18.0", default-features = false, features = ["z"] }`.
+  notify-rust 4.19+ moved to zbus 6, but ksni 0.3 is on zbus 5. Pinning 4.18 keeps ONE
+  zbus 5 and no tokio (~99 crates total). Unpin when ksni moves to zbus 6.
 
 ## Language and dependencies
 
@@ -383,5 +385,10 @@ Record answers to open questions and any design changes here, with dates.
   `clipper autostart`, doctor hotkey check). A taken hotkey is not fatal: the daemon
   records, `status`/`doctor` explain it and suggest binding `clipper save` instead.
   Verified live: XFCE's Alt+F10 is detected as taken, and Super+F10 is free.
+- 2026-12-06 (user): built-in save sound = **soft two-note rising chime** (~0.25 s,
+  quiet), synthesised in code as WAV, written to the tmpfs and played with pw-play →
+  paplay. The freedesktop camera-shutter is still preferred if it's installed.
+- 2026-12-06 (user): **no log file**. Logs go to stderr only. Messages must not say "see
+  the log"; point to `clipper doctor` or to running `clipper` in a terminal.
 - 2026-12-06: Save sound: use the freedesktop camera-shutter if installed, else a short
   sound bundled in the binary (no extra package needed).

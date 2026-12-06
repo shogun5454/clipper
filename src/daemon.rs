@@ -583,7 +583,7 @@ impl Daemon {
             RecState::Starting => return Err("Recording is just starting; nothing to save yet.".into()),
             RecState::Down { reason } => {
                 return Err(format!(
-                    "Recording is not running ({reason}). Clipper keeps retrying; see the log or run `clipper doctor`."
+                    "Recording is not running ({reason}). Clipper keeps retrying; if it keeps failing, run `clipper doctor`."
                 ))
             }
             RecState::Stopped => return Err("Clipper is shutting down.".into()),
