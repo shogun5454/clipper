@@ -204,9 +204,7 @@ impl Config {
                 self.mic_volume
             );
         }
-        if self.hotkey.trim().is_empty() {
-            bail!("`hotkey` must not be empty (example: \"Super+F10\")");
-        }
+        crate::hotkey::parse(&self.hotkey).map_err(|e| anyhow::anyhow!("`hotkey`: {e}"))?;
         if self.output_dir.trim().is_empty() {
             bail!("`output_dir` must not be empty");
         }
@@ -400,6 +398,8 @@ mod tests {
             ("nvenc_lookahead = 64", "nvenc_lookahead"),
             ("nvenc_bframes = 5", "nvenc_bframes"),
             ("hotkey = \"\"", "hotkey"),
+            ("hotkey = \"Hyper+F10\"", "hotkey"),
+            ("hotkey = \"Super+Banana\"", "hotkey"),
         ] {
             let err = format!("{:#}", Config::parse(text).unwrap_err());
             assert!(err.contains(key), "{text}: {err}");

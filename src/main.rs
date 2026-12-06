@@ -1,12 +1,14 @@
 //! Clipper: instant-replay clipping for X11.
 
 mod audio;
+mod autostart;
 mod buffer;
 mod config;
 mod daemon;
 mod display;
 mod doctor;
 mod encoder;
+mod hotkey;
 mod ipc;
 mod paths;
 mod process;
@@ -24,6 +26,7 @@ Usage:
   clipper status                  show the daemon's status
   clipper quit                    stop the daemon
   clipper doctor                  check this machine and explain what to fix
+  clipper autostart [on|off]      start Clipper at login (XDG autostart)
   clipper --help | --version
 
 Config: ~/.config/clipper/clipper.toml";
@@ -35,6 +38,7 @@ enum Cmd {
     Status,
     Quit,
     Doctor,
+    Autostart(String),
     Help,
     Version,
 }
@@ -59,6 +63,13 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
         ["status"] => Cmd::Status,
         ["quit"] => Cmd::Quit,
         ["doctor"] => Cmd::Doctor,
+        ["autostart"] => Cmd::Autostart("status".into()),
+        ["autostart", a @ ("on" | "off" | "status")] => Cmd::Autostart((*a).into()),
+        ["autostart", other] => {
+            return Err(format!(
+                "`clipper autostart` takes on, off or status, not `{other}`"
+            ))
+        }
         [other, ..] if words.len() == 1 => return Err(format!("unknown command `{other}`")),
         _ => return Err(format!("unexpected arguments: {}", words.join(" "))),
     };
@@ -99,6 +110,16 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 log::error!("{e:#}");
+                ExitCode::FAILURE
+            }
+        },
+        Cmd::Autostart(action) => match autostart::run(&action) {
+            Ok(msg) => {
+                println!("{msg}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("clipper: {e:#}");
                 ExitCode::FAILURE
             }
         },
@@ -152,5 +173,8 @@ mod tests {
         assert!(p("bogus").is_err());
         assert!(p("save now").is_err());
         assert!(p("save --test-source").is_err());
+        assert_eq!(p("autostart"), Ok(Cmd::Autostart("status".into())));
+        assert_eq!(p("autostart on"), Ok(Cmd::Autostart("on".into())));
+        assert!(p("autostart maybe").is_err());
     }
 }

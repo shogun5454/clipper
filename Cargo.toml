@@ -14,8 +14,11 @@ log = "0.4.35"
 serde = { version = "1.0.229", features = ["derive"] }
 signal-hook = "0.4.6"
 toml = "1.2.3"
-x11rb = { version = "0.14.0", default-features = false, features = ["randr"] }
+x11rb = { version = "0.14.0", default-features = false, features = ["randr", "xkb"] }
 
 [profile.release]
 lto = "thin"
 strip = true
+
+[dev-dependencies]
+x11rb = { version = "0.14.0", default-features = false, features = ["xtest", "randr", "xkb"] }

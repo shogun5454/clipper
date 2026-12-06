@@ -103,6 +103,7 @@ pub fn run() -> i32 {
     let nodes = check_gpu(&mut r);
     check_encoders(&mut r, &cfg, ffmpeg.as_deref(), &nodes, area);
     check_audio(&mut r, &cfg, ffmpeg.as_deref());
+    check_hotkey(&mut r, &cfg);
     check_desktop(&mut r);
     check_storage(&mut r, &cfg);
 
@@ -740,6 +741,40 @@ fn audio_source(
                 Err(e) => r.warn(format!("{label}: {name}: capture test failed: {e:#}"), None),
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------- hotkey
+
+fn check_hotkey(r: &mut Report, cfg: &Config) {
+    r.section("Hotkey");
+    if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
+        r.info("skipped: no X display");
+        return;
+    }
+    // If Clipper is running it holds the grab itself, so ask it instead of grabbing.
+    if let Ok(reply) = crate::ipc::send(&paths::socket_path(), crate::ipc::Request::Status) {
+        let line = reply
+            .message
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("hotkey: "))
+            .unwrap_or("?")
+            .to_string();
+        if line.starts_with("not active") {
+            r.warn(
+                format!("the running Clipper's hotkey is {line}"),
+                Some("see `clipper doctor` after `clipper quit` for details".into()),
+            );
+        } else {
+            r.ok(format!("the running Clipper listens for {line}"));
+        }
+        return;
+    }
+    match crate::hotkey::probe(&cfg.hotkey) {
+        Ok(hk) => r.ok(format!(
+            "{hk} is free; Clipper can use it (also with NumLock/CapsLock on)"
+        )),
+        Err((problem, fix)) => r.warn(problem, Some(fix)),
     }
 }
 

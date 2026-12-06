@@ -43,6 +43,8 @@ cargo build && cargo test          # unit tests (no display/GPU needed)
 ./target/debug/clipper run --test-source   # whole pipeline without screen/mic
 RUST_LOG=debug ./target/debug/clipper run  # prints the exact ffmpeg command
 cargo clippy --all-targets -- -D warnings
+cargo test -- --ignored live_hotkey   # real X: XTEST presses Super+F10 (press, 1.5 s hold,
+                                      # NumLock, CapsLock); needs DISPLAY, no running daemon
 cargo fmt
 ./target/debug/clipper doctor      # exit 0 = nothing FAILed
 ```
@@ -87,6 +89,19 @@ measurement.
 - `audio.rs` `watch()`: one long-running `pactl subscribe` (event-driven). Relevant lines
   are `'change' on server` (default device changed) and new/remove on sink/source. The
   daemon re-resolves and calls `recorder.reload()` only if the sources really changed.
+- `hotkey.rs`: parse ("Super+F10"; Ctrl/Control, Shift, Alt/Mod1, Super/Win/Mod4; F1-F35,
+  letters, digits, KP_0-9, named keys). `Grab` uses its own X connection and XGrabKey on
+  root for every subset of {Lock, NumLock mask, ScrollLock mask}. The masks are read from
+  the modifier map (NumLock = Mod2 here, ScrollLock unmapped). A BadAccess error →
+  `GrabError::Taken`. XKB detectable auto-repeat + `RepeatFilter` make a hold fire exactly
+  once. MappingNotify → re-grab. Losing the X connection → `Stopped::DisplayLost` → the
+  daemon exits (session over), except in test mode.
+- `display.rs` `ActiveWindow`: second X connection; `_NET_ACTIVE_WINDOW` →
+  `_NET_WM_NAME`/`WM_NAME`. `sanitize_title` strips "(N) " unread counters and
+  " — <browser>" suffixes, keeps `[A-Za-z0-9.-]`, turns the rest into `_`, and caps at 40.
+- `autostart.rs`: writes/removes `$XDG_CONFIG_HOME/autostart/clipper.desktop`. Exec is
+  `clipper` if that resolves to this binary on PATH, else the absolute path (with a note
+  to re-run after moving the binary).
 - `paths.rs`: config file, tmpfs buffer dir, lock file, socket path. `process.rs`: `find_in_path`,
   `run_with_timeout` for one-shot probes.
 
@@ -364,5 +379,9 @@ Record answers to open questions and any design changes here, with dates.
 - 2026-12-06 (user): add **`clipper autostart on|off`** (plus `status`), which writes/removes
   `~/.config/autostart/clipper.desktop` (`Exec=clipper run`). README still documents
   `.xinitrc` / WM autostart lines and why it is not a runit service.
+- 2026-12-06: Milestone 3 done (hotkey, 5 s hotkey cooldown, window-title clip names,
+  `clipper autostart`, doctor hotkey check). A taken hotkey is not fatal: the daemon
+  records, `status`/`doctor` explain it and suggest binding `clipper save` instead.
+  Verified live: XFCE's Alt+F10 is detected as taken, and Super+F10 is free.
 - 2026-12-06: Save sound: use the freedesktop camera-shutter if installed, else a short
   sound bundled in the binary (no extra package needed).

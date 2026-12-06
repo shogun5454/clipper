@@ -16,8 +16,9 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::audio::{self, Resolved};
 use crate::buffer::{self, Buffer};
 use crate::config::{self, Config, Resolution};
-use crate::display;
+use crate::display::{self, ActiveWindow};
 use crate::encoder::{self, EncoderKind, KEYFRAME_SECONDS};
+use crate::hotkey;
 use crate::ipc::{self, Reply, Request};
 use crate::paths;
 use crate::process::find_in_path;
@@ -30,6 +31,11 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(12);
 const TEST_SIZE: (u32, u32) = (1920, 1080);
 /// Audio events come in bursts; act once things have been quiet this long.
 const AUDIO_DEBOUNCE: Duration = Duration::from_millis(500);
+/// After a hotkey save, further hotkey presses are ignored this long (user decision:
+/// covers key repeat and accidental double taps). CLI/tray saves are not limited.
+const HOTKEY_COOLDOWN: Duration = Duration::from_secs(5);
+/// Max length of the window-title part of a clip name.
+const TITLE_MAX: usize = 40;
 /// How long shutdown waits for saves that are still being written.
 const SAVE_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -44,6 +50,8 @@ enum Event {
         client: Option<UnixStream>,
     },
     AudioChanged,
+    Hotkey,
+    HotkeyStopped(hotkey::Stopped),
 }
 
 /// Holds an exclusive flock on the lock file for the daemon's lifetime. The kernel drops
@@ -136,6 +144,42 @@ pub fn run(test_source: bool) -> Result<()> {
         }
     };
     log::info!("{}", setup.description);
+
+    // Hotkey and window titles need X; in test mode they're optional.
+    let has_display = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
+    let hotkey_status = if has_display {
+        let (tx_press, tx_stop) = (tx.clone(), tx.clone());
+        match hotkey::start(
+            &cfg.hotkey,
+            move || {
+                let _ = tx_press.send(Event::Hotkey);
+            },
+            move |why| {
+                let _ = tx_stop.send(Event::HotkeyStopped(why));
+            },
+        ) {
+            Ok(hk) => {
+                log::info!("hotkey: press {hk} to save a clip");
+                hk.to_string()
+            }
+            Err(e) => {
+                log::warn!("{e:#}");
+                let short = e.to_string();
+                let short = short.split(". Fix:").next().unwrap_or(&short).to_string();
+                format!("not active: {short}")
+            }
+        }
+    } else {
+        log::info!("no DISPLAY: hotkey disabled (use `clipper save`)");
+        "not active (no X display)".into()
+    };
+    let active_window = if has_display && !test_source {
+        ActiveWindow::connect()
+            .map_err(|e| log::debug!("window titles unavailable: {e:#}"))
+            .ok()
+    } else {
+        None
+    };
     if !test_source && find_in_path("pactl").is_some() {
         let tx = tx.clone();
         if let Err(e) = audio::watch(move || {
@@ -169,6 +213,9 @@ pub fn run(test_source: bool) -> Result<()> {
         saving: HashSet::new(),
         save_counter: 0,
         last_clip: None,
+        hotkey_status,
+        last_hotkey: None,
+        active_window,
     };
     let quit_client = daemon.event_loop(&rx);
     daemon.shutdown(&rx);
@@ -328,6 +375,9 @@ struct Daemon {
     saving: HashSet<PathBuf>,
     save_counter: u64,
     last_clip: Option<PathBuf>,
+    hotkey_status: String,
+    last_hotkey: Option<Instant>,
+    active_window: Option<ActiveWindow>,
 }
 
 impl Daemon {
@@ -369,6 +419,19 @@ impl Daemon {
                 Ok(Event::AudioChanged) => {
                     self.audio_check_at = Some(Instant::now() + AUDIO_DEBOUNCE);
                 }
+                Ok(Event::Hotkey) => self.on_hotkey(),
+                Ok(Event::HotkeyStopped(hotkey::Stopped::DisplayLost(why)))
+                    if !self.setup.test_source =>
+                {
+                    log::info!("X session ended ({why}), shutting down");
+                    return None;
+                }
+                Ok(Event::HotkeyStopped(
+                    hotkey::Stopped::DisplayLost(why) | hotkey::Stopped::Failed(why),
+                )) => {
+                    log::warn!("{why}");
+                    self.hotkey_status = format!("not active ({why})");
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return None,
             }
@@ -382,6 +445,21 @@ impl Daemon {
                 self.housekeeping();
             }
         }
+    }
+
+    fn on_hotkey(&mut self) {
+        if let Some(t) = self.last_hotkey {
+            if t.elapsed() < HOTKEY_COOLDOWN {
+                log::debug!(
+                    "hotkey ignored (within {} s of the last save)",
+                    HOTKEY_COOLDOWN.as_secs()
+                );
+                return;
+            }
+        }
+        self.last_hotkey = Some(Instant::now());
+        log::info!("hotkey pressed");
+        self.start_save(None);
     }
 
     fn on_recorder_event(&mut self, e: RecEvent) {
@@ -534,7 +612,16 @@ impl Daemon {
         let segments = save::pin_segments(&self.buffer.dir, selected, &link_dir)
             .map_err(|e| format!("{e:#}"))?;
         let out_dir = self.cfg.output_dir();
-        let stem = save::clip_stem(&save::now_local());
+        let mut stem = save::clip_stem(&save::now_local());
+        if let Some(title) = self
+            .active_window
+            .as_ref()
+            .and_then(ActiveWindow::title)
+            .and_then(|t| display::sanitize_title(&t, TITLE_MAX))
+        {
+            stem.push('_');
+            stem.push_str(&title);
+        }
         let output =
             save::unique_clip_path(&out_dir, &stem, |p| p.exists() || self.saving.contains(p));
         Ok((
@@ -621,8 +708,9 @@ impl Daemon {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "none yet".into());
         format!(
-            "{state}\n  {}\n  audio: {audio}\n  ready to save: {ready:.0} s ({} MB in RAM)\n  clips folder: {}\n  last clip: {last}\n  daemon running for {}, pid {}",
+            "{state}\n  {}\n  audio: {audio}\n  hotkey: {}\n  ready to save: {ready:.0} s ({} MB in RAM)\n  clips folder: {}\n  last clip: {last}\n  daemon running for {}, pid {}",
             self.setup.description,
+            self.hotkey_status,
             self.buffer.disk_usage() / 1_000_000,
             self.cfg.output_dir().display(),
             human_duration(self.started.elapsed()),
