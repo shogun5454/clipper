@@ -102,6 +102,17 @@ measurement.
 - `autostart.rs`: writes/removes `$XDG_CONFIG_HOME/autostart/clipper.desktop`. Exec is
   `clipper` if that resolves to this binary on PATH, else the absolute path (with a note
   to re-run after moving the binary).
+- `notify.rs`: `Notifier` (Clone, Arc inside). One worker thread sends D-Bus notifications
+  (notify-rust) so a slow bus never blocks the main loop. A missing notification daemon is
+  logged once. `send_once(key, …)` dedupes per run (missing audio devices). `close()`
+  flushes the queue (≤3 s) before exit, which is needed for the "could not start"
+  notification. Save sound: freedesktop camera-shutter if installed, else `chime_wav()`
+  (synthesised E5→A5, 0.42 s, peak −11.5 dBFS) written to the buffer dir and played with
+  pw-play → paplay.
+  Notifications: start ("Clipper is recording", how to save), clip saved (+sound), save
+  failed / couldn't save, recording stopped (once) → resumed, hotkey unavailable/stopped,
+  CPU encoding, encoder fallback, missing audio (once per device), startup failure
+  (including config errors).
 - `paths.rs`: config file, tmpfs buffer dir, lock file, socket path. `process.rs`: `find_in_path`,
   `run_with_timeout` for one-shot probes.
 
@@ -390,5 +401,13 @@ Record answers to open questions and any design changes here, with dates.
   paplay. The freedesktop camera-shutter is still preferred if it's installed.
 - 2026-12-06 (user): **no log file**. Logs go to stderr only. Messages must not say "see
   the log"; point to `clipper doctor` or to running `clipper` in a terminal.
+- 2026-12-06 (user): **startup notification every time** ("Clipper is recording. Press
+  Super+F10 to save the last 30 s."), sent when ffmpeg first really starts.
+- 2026-12-06 (user): ffmpeg crash → ONE "recording stopped" notification, then ONE
+  "recording resumed" once it works again. A crash loop doesn't repeat them.
+- 2026-12-06: Milestone 4 done. Every notification was verified live with dbus-monitor.
+  Release profile is now full LTO + codegen-units=1 + opt-level "s" (2.06 MB).
+  Known/accepted: the chime plays through the default sink, so the desktop monitor
+  records it into the buffer (as with ShadowPlay).
 - 2026-12-06: Save sound: use the freedesktop camera-shutter if installed, else a short
   sound bundled in the binary (no extra package needed).

@@ -10,6 +10,7 @@ mod doctor;
 mod encoder;
 mod hotkey;
 mod ipc;
+mod notify;
 mod paths;
 mod process;
 mod recorder;

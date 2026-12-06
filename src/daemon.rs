@@ -20,6 +20,7 @@ use crate::display::{self, ActiveWindow};
 use crate::encoder::{self, EncoderKind, KEYFRAME_SECONDS};
 use crate::hotkey;
 use crate::ipc::{self, Reply, Request};
+use crate::notify::{Level, Notifier};
 use crate::paths;
 use crate::process::find_in_path;
 use crate::recorder::{AudioSource, RecEvent, RecState, RecordSpec, Recorder, VideoSource};
@@ -36,6 +37,8 @@ const AUDIO_DEBOUNCE: Duration = Duration::from_millis(500);
 const HOTKEY_COOLDOWN: Duration = Duration::from_secs(5);
 /// Max length of the window-title part of a clip name.
 const TITLE_MAX: usize = 40;
+/// How long to wait for queued notifications when exiting.
+const NOTIFY_FLUSH: Duration = Duration::from_secs(3);
 /// How long shutdown waits for saves that are still being written.
 const SAVE_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -110,10 +113,18 @@ pub fn run(test_source: bool) -> Result<()> {
         Ok(None) => {}
         Err(e) => log::warn!("{e:#}; using built-in defaults"),
     }
-    let (cfg, _) = Config::load()?;
+    let (cfg, _) = match Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            // Started from autostart nobody sees stderr, so say it on screen too.
+            notify_startup_failure(&Notifier::new(true, None), &e);
+            return Err(e);
+        }
+    };
     let _lock = InstanceLock::acquire()?;
     let buffer = Buffer::new(paths::buffer_dir());
     buffer.create()?;
+    let notifier = Notifier::new(cfg.notify, cfg.sound.then_some(buffer.dir.as_path()));
 
     // Open the control socket first, so `clipper save/status` during the ~1 s of encoder
     // detection get "starting" instead of "not running".
@@ -126,9 +137,10 @@ pub fn run(test_source: bool) -> Result<()> {
             let _ = tx.send(Event::Client(req, stream));
         })?;
     }
-    let setup = match prepare(&cfg, &buffer, test_source) {
+    let setup = match prepare(&cfg, &buffer, test_source, &notifier) {
         Ok(s) => s,
         Err(e) => {
+            notify_startup_failure(&notifier, &e);
             // Tell anyone who asked in the meantime, then clean up.
             while let Ok(ev) = rx.try_recv() {
                 if let Event::Client(_, stream) = ev {
@@ -164,6 +176,11 @@ pub fn run(test_source: bool) -> Result<()> {
             }
             Err(e) => {
                 log::warn!("{e:#}");
+                notifier.send(
+                    Level::Warning,
+                    "Clipper hotkey not available",
+                    format!("{e:#}"),
+                );
                 let short = e.to_string();
                 let short = short.split(". Fix:").next().unwrap_or(&short).to_string();
                 format!("not active: {short}")
@@ -193,8 +210,9 @@ pub fn run(test_source: bool) -> Result<()> {
         let template = setup.template.clone();
         let cfg = cfg.clone();
         let tx = tx.clone();
+        let notifier = notifier.clone();
         Recorder::start(
-            move || with_audio(&template, &cfg, test_source),
+            move || with_audio(&template, &cfg, test_source, &notifier),
             move |e| {
                 let _ = tx.send(Event::Recorder(e));
             },
@@ -216,6 +234,9 @@ pub fn run(test_source: bool) -> Result<()> {
         hotkey_status,
         last_hotkey: None,
         active_window,
+        notifier: notifier.clone(),
+        announced_start: false,
+        down_notified: false,
     };
     let quit_client = daemon.event_loop(&rx);
     daemon.shutdown(&rx);
@@ -223,14 +244,24 @@ pub fn run(test_source: bool) -> Result<()> {
         log::debug!("could not remove {}: {e}", socket.display());
     }
     log::info!("stopped");
+    notifier.close(NOTIFY_FLUSH);
     if let Some(stream) = quit_client {
         ipc::respond(stream, &Reply::ok("Clipper stopped."));
     }
     Ok(())
 }
 
+fn notify_startup_failure(notifier: &Notifier, e: &anyhow::Error) {
+    notifier.send(
+        Level::Error,
+        "Clipper could not start",
+        format!("{e:#}\nRun `clipper doctor` in a terminal for details."),
+    );
+    notifier.close(NOTIFY_FLUSH);
+}
+
 /// Detect the video source and encoder (once, at startup).
-fn prepare(cfg: &Config, buffer: &Buffer, test_source: bool) -> Result<Setup> {
+fn prepare(cfg: &Config, buffer: &Buffer, test_source: bool, notifier: &Notifier) -> Result<Setup> {
     let ffmpeg = find_in_path("ffmpeg")
         .context("ffmpeg is not installed (sudo xbps-install -S ffmpeg6); run `clipper doctor`")?;
 
@@ -288,14 +319,24 @@ fn prepare(cfg: &Config, buffer: &Buffer, test_source: bool) -> Result<Setup> {
         bail!("no working H.264 encoder found; run `clipper doctor` to see why");
     };
     if det.fell_back {
-        log::warn!(
+        let msg = format!(
             "encoder = {:?} in the config doesn't work on this PC; using {enc} instead",
             cfg.encoder
         );
+        log::warn!("{msg}");
+        if enc.kind() != EncoderKind::X264 {
+            notifier.send(Level::Warning, "Clipper: encoder fallback", msg);
+        }
     }
     if enc.kind() == EncoderKind::X264 {
         log::warn!(
             "using CPU encoding (libx264): this costs game performance; run `clipper doctor`"
+        );
+        notifier.send(
+            Level::Warning,
+            "Clipper is using CPU encoding",
+            "No GPU video encoder works on this PC, so recording uses the CPU (libx264) and \
+             costs game performance. Run `clipper doctor` to see why.",
         );
     }
 
@@ -326,13 +367,18 @@ fn prepare(cfg: &Config, buffer: &Buffer, test_source: bool) -> Result<Setup> {
 }
 
 /// The template plus freshly resolved audio sources (called before every ffmpeg start).
-fn with_audio(template: &RecordSpec, cfg: &Config, test_source: bool) -> RecordSpec {
+fn with_audio(
+    template: &RecordSpec,
+    cfg: &Config,
+    test_source: bool,
+    notifier: &Notifier,
+) -> RecordSpec {
     let (desktop, mic) = if test_source {
         let tone =
             |setting: &str, freq| (setting.trim() != "none").then_some(AudioSource::Tone(freq));
         (tone(&cfg.audio_desktop, 440), tone(&cfg.audio_mic, 660))
     } else {
-        resolve_audio(cfg)
+        resolve_audio(cfg, notifier)
     };
     RecordSpec {
         desktop,
@@ -378,6 +424,11 @@ struct Daemon {
     hotkey_status: String,
     last_hotkey: Option<Instant>,
     active_window: Option<ActiveWindow>,
+    notifier: Notifier,
+    /// The "Clipper is recording" notification was shown.
+    announced_start: bool,
+    /// A "recording stopped" notification is up; the next start sends "resumed".
+    down_notified: bool,
 }
 
 impl Daemon {
@@ -430,6 +481,11 @@ impl Daemon {
                     hotkey::Stopped::DisplayLost(why) | hotkey::Stopped::Failed(why),
                 )) => {
                     log::warn!("{why}");
+                    self.notifier.send(
+                        Level::Warning,
+                        "Clipper hotkey stopped working",
+                        format!("{why}. Restart Clipper, or bind `clipper save` to a key in your desktop's keyboard settings."),
+                    );
                     self.hotkey_status = format!("not active ({why})");
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -462,6 +518,16 @@ impl Daemon {
         self.start_save(None);
     }
 
+    /// "Press Super+F10 to save the last 30 s." (or how to save without a hotkey).
+    fn how_to_save(&self) -> String {
+        let secs = self.cfg.buffer_seconds;
+        if self.hotkey_status.starts_with("not active") {
+            format!("Run `clipper save` to save the last {secs} s (the hotkey isn't active).")
+        } else {
+            format!("Press {} to save the last {secs} s.", self.hotkey_status)
+        }
+    }
+
     fn on_recorder_event(&mut self, e: RecEvent) {
         match e {
             RecEvent::Started { pid } => {
@@ -472,6 +538,18 @@ impl Daemon {
                     .unwrap_or_default();
                 log::info!("recording (ffmpeg pid {pid}); audio: {audio}");
                 self.announced_full = false;
+                if !self.announced_start {
+                    self.announced_start = true;
+                    self.down_notified = false;
+                    self.notifier
+                        .send(Level::Info, "Clipper is recording", self.how_to_save());
+                } else if std::mem::take(&mut self.down_notified) {
+                    self.notifier.send(
+                        Level::Info,
+                        "Clipper: recording resumed",
+                        "The replay buffer starts fresh, so the next clip may be shorter.",
+                    );
+                }
             }
             RecEvent::Reloading { reason } => log::info!("{reason}; restarting recording"),
             RecEvent::Died {
@@ -480,8 +558,17 @@ impl Daemon {
                 retry_in,
             } => {
                 log::error!("{reason}; restarting in {} s", retry_in.as_secs());
-                for line in stderr_tail {
+                for line in &stderr_tail {
                     log::error!("  ffmpeg: {line}");
+                }
+                if !self.down_notified {
+                    self.down_notified = true;
+                    let mut body = format!("{reason}. Clipper keeps retrying.");
+                    if let Some(line) = stderr_tail.last() {
+                        body.push_str(&format!("\nffmpeg: {line}"));
+                    }
+                    self.notifier
+                        .send(Level::Error, "Clipper: recording stopped", body);
                 }
             }
         }
@@ -531,7 +618,7 @@ impl Daemon {
         let Some(current) = self.recorder.current_spec() else {
             return;
         };
-        let (desktop, mic) = resolve_audio(&self.cfg);
+        let (desktop, mic) = resolve_audio(&self.cfg, &self.notifier);
         if desktop != current.desktop || mic != current.mic {
             let new = RecordSpec {
                 desktop,
@@ -564,11 +651,18 @@ impl Daemon {
                 if let Err(e) = spawned {
                     // The job (and the client) were dropped with the closure.
                     log::error!("could not start a save thread: {e}");
+                    self.notifier.send(
+                        Level::Error,
+                        "Saving the clip failed",
+                        format!("could not start a save thread: {e}"),
+                    );
                     self.saving.clear();
                 }
             }
             Err(msg) => {
                 log::warn!("cannot save: {msg}");
+                self.notifier
+                    .send(Level::Error, "Couldn't save a clip", &msg);
                 if let Some(c) = client {
                     ipc::respond(c, &Reply::err(msg));
                 }
@@ -659,17 +753,25 @@ impl Daemon {
                     saved.took.as_secs_f64(),
                     saved.path.display()
                 );
-                if let Some(note) = short_note {
+                if let Some(note) = &short_note {
                     msg.push('\n');
-                    msg.push_str(&note);
+                    msg.push_str(note);
                 }
                 log::info!("{}", msg.replace('\n', " | "));
+                self.notifier.play_save_sound();
+                self.notifier.send(
+                    Level::Info,
+                    "Clip saved",
+                    saved_body(&saved, short_note.as_deref()),
+                );
                 self.last_clip = Some(saved.path);
                 Reply::ok(msg)
             }
             Err(e) => {
                 let msg = format!("Saving the clip failed: {e:#}");
                 log::error!("{msg}");
+                self.notifier
+                    .send(Level::Error, "Saving the clip failed", format!("{e:#}"));
                 Reply::err(msg)
             }
         };
@@ -725,6 +827,7 @@ impl Daemon {
             recorder,
             buffer,
             mut saving,
+            notifier,
             ..
         } = self;
         recorder.stop();
@@ -743,9 +846,13 @@ impl Daemon {
                     let reply = match result {
                         Ok(s) => {
                             log::info!("clip saved: {}", s.path.display());
+                            notifier.send(Level::Info, "Clip saved", saved_body(&s, None));
                             Reply::ok(format!("Clip saved: {}", s.path.display()))
                         }
-                        Err(e) => Reply::err(format!("Saving the clip failed: {e:#}")),
+                        Err(e) => {
+                            notifier.send(Level::Error, "Saving the clip failed", format!("{e:#}"));
+                            Reply::err(format!("Saving the clip failed: {e:#}"))
+                        }
                     };
                     if let Some(c) = client {
                         ipc::respond(c, &reply);
@@ -766,7 +873,7 @@ impl Daemon {
 }
 
 /// Resolve desktop + mic sources. Never fails: missing audio just means a quieter clip.
-fn resolve_audio(cfg: &Config) -> (Option<AudioSource>, Option<AudioSource>) {
+fn resolve_audio(cfg: &Config, notifier: &Notifier) -> (Option<AudioSource>, Option<AudioSource>) {
     let explicit = |s: &str| !matches!(s.trim(), "auto" | "none");
     match audio::query() {
         Ok(pi) => {
@@ -775,6 +882,14 @@ fn resolve_audio(cfg: &Config) -> (Option<AudioSource>, Option<AudioSource>) {
                 Resolved::Disabled => None,
                 Resolved::Missing(why) => {
                     log::warn!("{label}: {why}; recording without it");
+                    notifier.send_once(
+                        label,
+                        Level::Warning,
+                        format!("Clipper: no {label}"),
+                        format!(
+                            "{why}. Clips are recorded without it; run `clipper doctor` for help."
+                        ),
+                    );
                     None
                 }
             };
@@ -793,10 +908,37 @@ fn resolve_audio(cfg: &Config) -> (Option<AudioSource>, Option<AudioSource>) {
             let (d, m) = (named(&cfg.audio_desktop), named(&cfg.audio_mic));
             if d.is_none() && m.is_none() {
                 log::warn!("recording without audio");
+                notifier.send_once(
+                    "audio",
+                    Level::Warning,
+                    "Clipper: no audio",
+                    format!(
+                        "{e:#}. Clips are recorded without sound; run `clipper doctor` for help."
+                    ),
+                );
             }
             (d, m)
         }
     }
+}
+
+/// Notification body for a saved clip: the name, then length and size.
+fn saved_body(s: &Saved, note: Option<&str>) -> String {
+    let name = s
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut body = format!(
+        "{name}\n{:.0} s · {:.0} MB",
+        s.duration,
+        s.bytes as f64 / 1e6
+    );
+    if let Some(n) = note {
+        body.push('\n');
+        body.push_str(n);
+    }
+    body
 }
 
 fn describe_audio(spec: &RecordSpec) -> String {

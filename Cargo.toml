@@ -11,13 +11,18 @@ anyhow = "1.0.105"
 env_logger = { version = "0.11.12", default-features = false, features = ["humantime"] }
 libc = "0.2.191"
 log = "0.4.35"
+notify-rust = { version = "=4.18.0", default-features = false, features = ["z"] }
 serde = { version = "1.0.229", features = ["derive"] }
 signal-hook = "0.4.6"
 toml = "1.2.3"
 x11rb = { version = "0.14.0", default-features = false, features = ["randr", "xkb"] }
 
 [profile.release]
-lto = "thin"
+# Full LTO + size optimisation: 3.6 MB → 2.1 MB once zbus came in. The daemon's own
+# CPU use is negligible (ffmpeg does the work), so "s" costs nothing measurable.
+lto = true
+codegen-units = 1
+opt-level = "s"
 strip = true
 
 [dev-dependencies]
