@@ -27,6 +27,7 @@ Usage:
   clipper save                    save a clip from the running daemon
   clipper status                  show the daemon's status
   clipper quit                    stop the daemon
+  clipper reload                  apply config changes now (also automatic on save)
   clipper doctor                  check this machine and explain what to fix
   clipper autostart [on|off]      start Clipper at login (XDG autostart)
   clipper --help | --version
@@ -39,6 +40,7 @@ enum Cmd {
     Save,
     Status,
     Quit,
+    Reload,
     Doctor,
     Autostart(String),
     Help,
@@ -64,6 +66,7 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
         ["save"] => Cmd::Save,
         ["status"] => Cmd::Status,
         ["quit"] => Cmd::Quit,
+        ["reload"] => Cmd::Reload,
         ["doctor"] => Cmd::Doctor,
         ["autostart"] => Cmd::Autostart("status".into()),
         ["autostart", a @ ("on" | "off" | "status")] => Cmd::Autostart((*a).into()),
@@ -126,6 +129,7 @@ fn main() -> ExitCode {
             }
         },
         Cmd::Save => client(ipc::Request::Save),
+        Cmd::Reload => client(ipc::Request::Reload),
         Cmd::Status => client(ipc::Request::Status),
         Cmd::Quit => client(ipc::Request::Quit),
     }

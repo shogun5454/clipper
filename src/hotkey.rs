@@ -6,6 +6,10 @@
 
 use anyhow::{bail, Context, Result};
 use std::fmt;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyError;
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
@@ -439,21 +443,75 @@ fn modifier_mask_for(conn: &RustConnection, keysym: u32) -> Result<u16> {
 
 /// Grab the hotkey and listen on a background thread. Returns an error (with help text)
 /// if the key can't be grabbed. `on_lost` is called if listening stops later.
+/// A running hotkey listener. [`Listener::stop`] releases the key again (used when the
+/// hotkey is changed in the config while Clipper runs).
+pub struct Listener {
+    pub hotkey: Hotkey,
+    stopping: Arc<AtomicBool>,
+    /// A duplicate of the X connection's socket, used to wake the listener thread.
+    socket: OwnedFd,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Listener {
+    /// Stop listening. Shutting the socket down wakes the blocked thread; the X server
+    /// drops the client and with it every grab.
+    pub fn stop(mut self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        // SAFETY: `socket` is our own valid duplicate of the X connection's fd.
+        unsafe {
+            libc::shutdown(self.socket.as_raw_fd(), libc::SHUT_RDWR);
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Grab the hotkey and listen on a background thread. `on_lost` is called if listening
+/// stops on its own later (not after [`Listener::stop`]).
 pub fn start(
     spec: &str,
     on_press: impl Fn() + Send + 'static,
     on_lost: impl Fn(Stopped) + Send + 'static,
-) -> Result<Hotkey> {
+) -> Result<Listener> {
     let hotkey = parse(spec).map_err(|e| anyhow::anyhow!("`hotkey`: {e}"))?;
-    let grab = match Grab::new(hotkey) {
-        Ok(g) => g,
-        Err(e) => bail!(grab_failure_help(spec, &e)),
+    // Right after another listener stopped, the server may not have released its grab
+    // yet: retry "taken" briefly.
+    let mut tries = 0;
+    let grab = loop {
+        match Grab::new(hotkey) {
+            Ok(g) => break g,
+            Err(GrabError::Taken) if tries < 5 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => bail!(grab_failure_help(spec, &e)),
+        }
     };
-    std::thread::Builder::new()
+    let socket = grab
+        .conn
+        .stream()
+        .as_fd()
+        .try_clone_to_owned()
+        .context("could not duplicate the X connection")?;
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stopping);
+    let thread = std::thread::Builder::new()
         .name("hotkey".into())
-        .spawn(move || on_lost(grab.run(on_press)))
+        .spawn(move || {
+            let why = grab.run(on_press);
+            if !stop_flag.load(Ordering::SeqCst) {
+                on_lost(why);
+            }
+        })
         .context("could not start the hotkey thread")?;
-    Ok(hotkey)
+    Ok(Listener {
+        hotkey,
+        stopping,
+        socket,
+        thread: Some(thread),
+    })
 }
 
 /// Can the hotkey be grabbed right now? (For `clipper doctor`; releases it again.)
@@ -611,6 +669,26 @@ mod tests {
         combo(Duration::from_millis(30));
         tap(caps);
         assert_eq!(n(), 4, "with CapsLock");
+
+        // A stoppable listener releases the key, and the same key can be taken again.
+        let lost = Arc::new(AtomicUsize::new(0));
+        let l2 = Arc::clone(&lost);
+        let listener = start(
+            "Ctrl+Shift+F11",
+            || {},
+            move |_| {
+                l2.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .expect("grab Ctrl+Shift+F11");
+        listener.stop();
+        let again = start("Ctrl+Shift+F11", || {}, |_| {}).expect("re-grab after stop");
+        again.stop();
+        assert_eq!(
+            lost.load(Ordering::SeqCst),
+            0,
+            "stop() is not reported as lost"
+        );
     }
 
     #[test]

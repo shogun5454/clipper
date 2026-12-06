@@ -43,7 +43,7 @@ struct Inner {
     tx: Mutex<Option<Sender<Message>>>,
     /// Signalled by the worker when it has drained its queue and exited.
     done: Mutex<Option<Receiver<()>>>,
-    sound: Option<Sound>,
+    sound: Mutex<Option<Sound>>,
     /// Keys of `send_once` messages already shown.
     once: Mutex<HashSet<String>>,
 }
@@ -65,7 +65,7 @@ impl Notifier {
             inner: Arc::new(Inner {
                 tx: Mutex::new(tx),
                 done: Mutex::new(done),
-                sound: sound_dir.and_then(Sound::prepare),
+                sound: Mutex::new(sound_dir.and_then(Sound::prepare)),
                 once: Mutex::new(HashSet::new()),
             }),
         }
@@ -95,9 +95,25 @@ impl Notifier {
     }
 
     pub fn play_save_sound(&self) {
-        if let Some(s) = &self.inner.sound {
+        if let Some(s) = lock(&self.inner.sound).as_ref() {
             s.play();
         }
+    }
+
+    /// Apply changed `notify` / `sound` settings while running.
+    pub fn configure(&self, notify: bool, sound_dir: Option<&Path>) {
+        {
+            let mut tx = lock(&self.inner.tx);
+            if !notify {
+                drop(tx.take()); // the worker finishes its queue and exits
+            } else if tx.is_none() {
+                if let Some((t, done)) = spawn_worker() {
+                    *tx = Some(t);
+                    *lock(&self.inner.done) = Some(done);
+                }
+            }
+        }
+        *lock(&self.inner.sound) = sound_dir.and_then(Sound::prepare);
     }
 
     /// Deliver what's queued (waiting at most `timeout`) and stop. Later sends are dropped.
@@ -300,6 +316,8 @@ mod tests {
         n.play_save_sound();
         n.close(Duration::from_millis(10)); // returns at once
         assert!(lock(&n.inner.once).contains("k"));
+        n.configure(false, None);
+        assert!(lock(&n.inner.tx).is_none());
     }
 
     #[test]

@@ -11,6 +11,7 @@ use std::io::{Read, Seek, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::audio::{self, Resolved};
@@ -115,6 +116,7 @@ pub fn run(test_source: bool) -> Result<()> {
         Ok(None) => {}
         Err(e) => log::warn!("{e:#}; using built-in defaults"),
     }
+    let config_stamp = config::stamp(&paths::config_file());
     let (cfg, _) = match Config::load() {
         Ok(c) => c,
         Err(e) => {
@@ -161,37 +163,6 @@ pub fn run(test_source: bool) -> Result<()> {
 
     // Hotkey and window titles need X; in test mode they're optional.
     let has_display = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
-    let hotkey_status = if has_display {
-        let (tx_press, tx_stop) = (tx.clone(), tx.clone());
-        match hotkey::start(
-            &cfg.hotkey,
-            move || {
-                let _ = tx_press.send(Event::Hotkey);
-            },
-            move |why| {
-                let _ = tx_stop.send(Event::HotkeyStopped(why));
-            },
-        ) {
-            Ok(hk) => {
-                log::info!("hotkey: press {hk} to save a clip");
-                hk.to_string()
-            }
-            Err(e) => {
-                log::warn!("{e:#}");
-                notifier.send(
-                    Level::Warning,
-                    "Clipper hotkey not available",
-                    format!("{e:#}"),
-                );
-                let short = e.to_string();
-                let short = short.split(". Fix:").next().unwrap_or(&short).to_string();
-                format!("not active: {short}")
-            }
-        }
-    } else {
-        log::info!("no DISPLAY: hotkey disabled (use `clipper save`)");
-        "not active (no X display)".into()
-    };
     let active_window = if has_display && !test_source {
         ActiveWindow::connect()
             .map_err(|e| log::debug!("window titles unavailable: {e:#}"))
@@ -208,37 +179,25 @@ pub fn run(test_source: bool) -> Result<()> {
         }
     }
 
+    // The recorder asks for a fresh spec before every ffmpeg start; a config reload
+    // swaps what it reads here.
+    let spec_source = Arc::new(Mutex::new(SpecSource {
+        template: setup.template.clone(),
+        cfg: cfg.clone(),
+    }));
     let recorder = {
-        let template = setup.template.clone();
-        let cfg = cfg.clone();
+        let src = Arc::clone(&spec_source);
         let tx = tx.clone();
         let notifier = notifier.clone();
         Recorder::start(
-            move || with_audio(&template, &cfg, test_source, &notifier),
+            move || {
+                let s = src.lock().unwrap_or_else(|p| p.into_inner());
+                with_audio(&s.template, &s.cfg, test_source, &notifier)
+            },
             move |e| {
                 let _ = tx.send(Event::Recorder(e));
             },
         )
-    };
-
-    let tray = if cfg.tray {
-        let tx = tx.clone();
-        let view = tray::View {
-            recording: false,
-            status: "Starting…".into(),
-            hotkey: None,
-        };
-        match tray::start(view, move |a| {
-            let _ = tx.send(Event::Tray(a));
-        }) {
-            Ok(t) => Some(t),
-            Err(e) => {
-                log::warn!("{e:#}; continuing without a tray icon");
-                None
-            }
-        }
-    } else {
-        None
     };
 
     let mut daemon = Daemon {
@@ -253,15 +212,21 @@ pub fn run(test_source: bool) -> Result<()> {
         saving: HashSet::new(),
         save_counter: 0,
         last_clip: None,
-        hotkey_status,
+        hotkey_status: String::new(),
         last_hotkey: None,
         active_window,
         notifier: notifier.clone(),
         announced_start: false,
         down_notified: false,
-        tray,
+        tray: None,
+        hotkey: None,
+        has_display,
+        spec_source,
+        config_stamp,
+        config_pending: None,
     };
-    daemon.refresh_tray();
+    daemon.start_hotkey();
+    daemon.apply_tray();
     let quit_client = daemon.event_loop(&rx);
     daemon.shutdown(&rx);
     if let Err(e) = std::fs::remove_file(&socket) {
@@ -454,6 +419,19 @@ struct Daemon {
     /// A "recording stopped" notification is up; the next start sends "resumed".
     down_notified: bool,
     tray: Option<TrayHandle>,
+    hotkey: Option<hotkey::Listener>,
+    has_display: bool,
+    spec_source: Arc<Mutex<SpecSource>>,
+    /// The config file version that is applied.
+    config_stamp: config::Stamp,
+    /// A newer version seen on the last tick; applied once it stops changing.
+    config_pending: Option<config::Stamp>,
+}
+
+/// What the recorder builds each ffmpeg command from.
+struct SpecSource {
+    template: RecordSpec,
+    cfg: Config,
 }
 
 impl Daemon {
@@ -482,6 +460,15 @@ impl Daemon {
                     return Some(stream);
                 }
                 Ok(Event::Client(Request::Save, stream)) => self.start_save(Some(stream)),
+                Ok(Event::Client(Request::Reload, stream)) => {
+                    self.config_stamp = config::stamp(&paths::config_file());
+                    self.config_pending = None;
+                    let reply = match self.reload_config() {
+                        Ok(msg) => Reply::ok(msg),
+                        Err(msg) => Reply::err(msg),
+                    };
+                    ipc::respond(stream, &reply);
+                }
                 Ok(Event::Client(Request::Status, stream)) => {
                     ipc::respond(stream, &Reply::ok(self.status()))
                 }
@@ -518,6 +505,7 @@ impl Daemon {
                         format!("{why}. Restart Clipper, or bind `clipper save` to a key in your desktop's keyboard settings."),
                     );
                     self.hotkey_status = format!("not active ({why})");
+                    self.hotkey = None;
                     self.refresh_tray();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -531,6 +519,7 @@ impl Daemon {
             if now >= next_housekeeping {
                 next_housekeeping = now + tick;
                 self.housekeeping();
+                self.watch_config_file();
                 self.refresh_tray();
             }
         }
@@ -580,7 +569,7 @@ impl Daemon {
                     "config-restart",
                     Level::Info,
                     "Editing the Clipper config",
-                    "Changes take effect the next time Clipper starts (Quit, then run `clipper`).",
+                    "Changes are applied as soon as you save the file.",
                 );
             }
             tray::Action::Quit => return true,
@@ -630,6 +619,157 @@ impl Daemon {
                 format!("could not run xdg-open: {e}"),
             ),
         }
+    }
+
+    /// (Re)grab the configured hotkey, releasing the previous one.
+    fn start_hotkey(&mut self) {
+        if let Some(old) = self.hotkey.take() {
+            old.stop();
+        }
+        if !self.has_display {
+            log::info!("no DISPLAY: hotkey disabled (use `clipper save`)");
+            self.hotkey_status = "not active (no X display)".into();
+            return;
+        }
+        let (tx_press, tx_stop) = (self.tx.clone(), self.tx.clone());
+        match hotkey::start(
+            &self.cfg.hotkey,
+            move || {
+                let _ = tx_press.send(Event::Hotkey);
+            },
+            move |why| {
+                let _ = tx_stop.send(Event::HotkeyStopped(why));
+            },
+        ) {
+            Ok(listener) => {
+                log::info!("hotkey: press {} to save a clip", listener.hotkey);
+                self.hotkey_status = listener.hotkey.to_string();
+                self.hotkey = Some(listener);
+            }
+            Err(e) => {
+                log::warn!("{e:#}");
+                self.notifier.send(
+                    Level::Warning,
+                    "Clipper hotkey not available",
+                    format!("{e:#}"),
+                );
+                let short = e.to_string();
+                let short = short.split(". Fix:").next().unwrap_or(&short).to_string();
+                self.hotkey_status = format!("not active: {short}");
+            }
+        }
+    }
+
+    /// Show or remove the tray icon according to `cfg.tray`.
+    fn apply_tray(&mut self) {
+        if self.cfg.tray && self.tray.is_none() {
+            let tx = self.tx.clone();
+            let view = tray::View {
+                recording: false,
+                status: "Starting…".into(),
+                hotkey: None,
+            };
+            match tray::start(view, move |a| {
+                let _ = tx.send(Event::Tray(a));
+            }) {
+                Ok(t) => self.tray = Some(t),
+                Err(e) => log::warn!("{e:#}; continuing without a tray icon"),
+            }
+        } else if !self.cfg.tray {
+            if let Some(t) = self.tray.take() {
+                t.shutdown();
+            }
+        }
+        self.refresh_tray();
+    }
+
+    /// Called every tick: apply the config file once an edit has settled (unchanged for one
+    /// tick, so a half-written file from an editor is never applied).
+    fn watch_config_file(&mut self) {
+        let now = config::stamp(&paths::config_file());
+        if now == self.config_stamp {
+            self.config_pending = None;
+        } else if self.config_pending.as_ref() == Some(&now) {
+            self.config_pending = None;
+            self.config_stamp = now;
+            log::info!("config file changed, applying it");
+            let _ = self.reload_config();
+        } else {
+            self.config_pending = Some(now);
+        }
+    }
+
+    /// Re-read the config and apply what changed. Ok/Err are user-facing summaries.
+    fn reload_config(&mut self) -> Result<String, String> {
+        let new = match Config::load() {
+            Ok((c, _)) => c,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                log::warn!("config not applied: {msg}");
+                self.notifier.send(
+                    Level::Error,
+                    "Clipper config not applied",
+                    format!("{msg}\nThe previous settings stay in use until this is fixed."),
+                );
+                return Err(format!("Config not applied: {msg}"));
+            }
+        };
+        let changed = config::changed_keys(&self.cfg, &new);
+        if changed.is_empty() {
+            return Ok("Config unchanged.".into());
+        }
+        log::info!("config changed: {}", changed.join(", "));
+        let video = changed.iter().any(|k| config::VIDEO_KEYS.contains(k));
+        let audio = changed.iter().any(|k| config::AUDIO_KEYS.contains(k));
+        if video {
+            // Re-detect the encoder etc. for the new settings (~1 s of test encoding).
+            match prepare(&new, &self.buffer, self.setup.test_source, &self.notifier) {
+                Ok(setup) => {
+                    log::info!("{}", setup.description);
+                    self.setup = setup;
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    log::warn!("config not applied: {msg}");
+                    self.notifier.send(
+                        Level::Error,
+                        "Clipper config not applied",
+                        format!("{msg}\nThe previous settings stay in use."),
+                    );
+                    return Err(format!("Config not applied: {msg}"));
+                }
+            }
+        }
+        let old = std::mem::replace(&mut self.cfg, new);
+        {
+            let mut src = self.spec_source.lock().unwrap_or_else(|p| p.into_inner());
+            src.template = self.setup.template.clone();
+            src.cfg = self.cfg.clone();
+        }
+        if video || audio {
+            self.recorder
+                .reload(&format!("config changed ({})", changed.join(", ")));
+        }
+        if old.notify != self.cfg.notify || old.sound != self.cfg.sound {
+            self.notifier.configure(
+                self.cfg.notify,
+                self.cfg.sound.then_some(self.buffer.dir.as_path()),
+            );
+        }
+        if old.hotkey != self.cfg.hotkey {
+            self.start_hotkey();
+        }
+        if old.tray != self.cfg.tray {
+            self.apply_tray();
+        }
+        self.refresh_tray();
+        let mut summary = format!("Config applied: {} changed.", changed.join(", "));
+        if video || audio {
+            summary.push_str(" Recording restarted, so the replay buffer starts fresh.");
+        }
+        self.notifier
+            .send(Level::Info, "Clipper config applied", summary.clone());
+        Ok(summary)
     }
 
     /// Push the current state to the tray icon (cheap if nothing changed).
@@ -988,8 +1128,12 @@ impl Daemon {
             mut saving,
             notifier,
             tray,
+            hotkey,
             ..
         } = self;
+        if let Some(h) = hotkey {
+            h.stop();
+        }
         recorder.stop();
         // Let saves in progress finish before the pinned segments are deleted.
         let deadline = Instant::now() + SAVE_DRAIN_TIMEOUT;

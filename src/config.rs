@@ -52,8 +52,9 @@ impl Default for Config {
 /// Written to the config path on first run. Must stay in sync with `Config::default()`
 /// (a unit test enforces it).
 pub const DEFAULT_TOML: &str = r#"# Clipper configuration. Lines starting with # are comments.
-# Changes take effect when Clipper is restarted (`clipper quit`, then `clipper`).
-# Run `clipper doctor` after editing to check everything.
+# A running Clipper applies changes as soon as you save this file (if something is
+# wrong, a notification names the setting and the old settings stay in use).
+# `clipper doctor` checks everything.
 
 # How many seconds a saved clip covers. Clips are cut on 2-second keyframes, so a
 # 30-second buffer gives 30-32 second clips. RAM use is about bitrate x seconds.
@@ -166,55 +167,75 @@ impl Config {
         }
     }
 
-    pub fn validate(&self) -> Result<()> {
+    /// Every problem in the config, each naming its key. Empty = valid.
+    pub fn problems(&self) -> Vec<String> {
+        let mut p = Vec::new();
         if !(5..=600).contains(&self.buffer_seconds) {
-            bail!(
+            p.push(format!(
                 "`buffer_seconds` must be between 5 and 600 (got {})",
                 self.buffer_seconds
-            );
+            ));
         }
         if !(1..=240).contains(&self.fps) {
-            bail!("`fps` must be between 1 and 240 (got {})", self.fps);
+            p.push(format!(
+                "`fps` must be between 1 and 240 (got {})",
+                self.fps
+            ));
         }
-        let bps = parse_bitrate(&self.bitrate)
-            .with_context(|| format!("`bitrate` = {:?} is not valid", self.bitrate))?;
-        if !(500_000..=200_000_000).contains(&bps) {
-            bail!(
+        match parse_bitrate(&self.bitrate) {
+            Err(e) => p.push(format!("`bitrate` = {:?} is not valid: {e}", self.bitrate)),
+            Ok(bps) if !(500_000..=200_000_000).contains(&bps) => p.push(format!(
                 "`bitrate` must be between 500k and 200M (got {:?})",
                 self.bitrate
-            );
+            )),
+            Ok(_) => {}
         }
         if self.nvenc_lookahead > 32 {
-            bail!(
+            p.push(format!(
                 "`nvenc_lookahead` must be between 0 and 32 frames (got {})",
                 self.nvenc_lookahead
-            );
+            ));
         }
         if self.nvenc_bframes > 4 {
-            bail!(
+            p.push(format!(
                 "`nvenc_bframes` must be between 0 and 4 (got {})",
                 self.nvenc_bframes
-            );
+            ));
         }
-        parse_resolution(&self.resolution)
-            .with_context(|| format!("`resolution` = {:?} is not valid", self.resolution))?;
+        if let Err(e) = parse_resolution(&self.resolution) {
+            p.push(format!(
+                "`resolution` = {:?} is not valid: {e:#}",
+                self.resolution
+            ));
+        }
         if !(0.0..=4.0).contains(&self.mic_volume) {
-            bail!(
+            p.push(format!(
                 "`mic_volume` must be between 0.0 and 4.0 (got {})",
                 self.mic_volume
-            );
+            ));
         }
-        crate::hotkey::parse(&self.hotkey).map_err(|e| anyhow::anyhow!("`hotkey`: {e}"))?;
+        if let Err(e) = crate::hotkey::parse(&self.hotkey) {
+            p.push(format!("`hotkey`: {e}"));
+        }
         if self.output_dir.trim().is_empty() {
-            bail!("`output_dir` must not be empty");
+            p.push("`output_dir` must not be empty".into());
         }
         if self.audio_desktop.trim().is_empty() {
-            bail!("`audio_desktop` must be \"auto\", \"none\" or a source name");
+            p.push("`audio_desktop` must be \"auto\", \"none\" or a source name".into());
         }
         if self.audio_mic.trim().is_empty() {
-            bail!("`audio_mic` must be \"auto\", \"none\" or a source name");
+            p.push("`audio_mic` must be \"auto\", \"none\" or a source name".into());
         }
-        Ok(())
+        p
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let p = self.problems();
+        match p.len() {
+            0 => Ok(()),
+            1 => bail!("{}", p[0]),
+            n => bail!("{n} problems: {}", p.join("; ")),
+        }
     }
 
     /// Video bitrate in bits per second (validated in `validate`).
@@ -243,7 +264,8 @@ impl Config {
 /// One-line TOML error that always shows the offending line (and so the key), e.g.
 /// "line 1 (`fps = "sixty"`): invalid type: string "sixty", expected u32".
 fn toml_error(text: &str, e: &toml::de::Error) -> anyhow::Error {
-    let msg = e.message().trim().replace('\n', " ");
+    let raw = e.message().trim().replace('\n', " ");
+    let msg = did_you_mean(&raw).unwrap_or(raw);
     let Some(span) = e.span() else {
         return anyhow::anyhow!("{msg}");
     };
@@ -255,6 +277,93 @@ fn toml_error(text: &str, e: &toml::de::Error) -> anyhow::Error {
     } else {
         anyhow::anyhow!("line {line_no} (`{line}`): {msg}")
     }
+}
+
+/// Settings whose change needs a new encoder setup (and a recording restart).
+pub const VIDEO_KEYS: &[&str] = &[
+    "buffer_seconds",
+    "fps",
+    "bitrate",
+    "encoder",
+    "nvenc_lookahead",
+    "nvenc_bframes",
+    "resolution",
+];
+/// Settings whose change needs a recording restart (audio is re-resolved on every start).
+pub const AUDIO_KEYS: &[&str] = &["audio_desktop", "audio_mic", "mic_volume"];
+
+/// Names of the settings that differ between `a` and `b`, in file order.
+pub fn changed_keys(a: &Config, b: &Config) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    macro_rules! cmp {
+        ($($f:ident),*) => { $( if a.$f != b.$f { out.push(stringify!($f)); } )* };
+    }
+    cmp!(
+        buffer_seconds,
+        fps,
+        bitrate,
+        encoder,
+        nvenc_lookahead,
+        nvenc_bframes,
+        resolution,
+        hotkey,
+        output_dir,
+        audio_desktop,
+        audio_mic,
+        mic_volume,
+        notify,
+        sound,
+        tray
+    );
+    out
+}
+
+/// Identifies one version of the config file (None = no file), to notice edits.
+pub type Stamp = Option<(std::time::SystemTime, u64)>;
+
+pub fn stamp(path: &Path) -> Stamp {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// Turn serde's "unknown field `bitrat`, expected one of `a`, `b`, ..." (and the same for
+/// enum variants) into "unknown setting `bitrat` (did you mean `bitrate`?)".
+fn did_you_mean(msg: &str) -> Option<String> {
+    let (what, rest) = if let Some(r) = msg.strip_prefix("unknown field `") {
+        ("setting", r)
+    } else {
+        ("value", msg.strip_prefix("unknown variant `")?)
+    };
+    let (bad, rest) = rest.split_once('`')?;
+    let options: Vec<&str> = rest.split('`').skip(1).step_by(2).collect();
+    let (best, dist) = options
+        .iter()
+        .map(|o| (*o, edit_distance(&bad.to_ascii_lowercase(), o)))
+        .min_by_key(|(_, d)| *d)?;
+    let mut out = format!("unknown {what} `{bad}`");
+    if dist <= (bad.len() / 3).max(2) {
+        out.push_str(&format!(" (did you mean `{best}`?)"));
+    } else if what == "value" {
+        out.push_str(&format!(" (use one of: {})", options.join(", ")));
+    } else {
+        out.push_str(" (valid settings are listed in the default config; see the README)");
+    }
+    Some(out)
+}
+
+/// Levenshtein distance (small strings only).
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != *cb);
+            cur.push((prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
 }
 
 /// Parse "20M", "12000k", "8000000" (also "20Mbps", case-insensitive) into bits/s.
@@ -361,6 +470,81 @@ mod tests {
         );
         assert_eq!(cfg.output_dir(), paths::home_dir().join("clips"));
         assert!(!cfg.tray);
+    }
+
+    #[test]
+    fn typos_get_suggestions() {
+        let err = Config::parse("bitrat = \"20M\"").unwrap_err().to_string();
+        assert!(
+            err.contains("unknown setting `bitrat` (did you mean `bitrate`?)"),
+            "{err}"
+        );
+        let err = Config::parse("encoder = \"nvec\"").unwrap_err().to_string();
+        assert!(err.contains("(did you mean `nvenc`?)"), "{err}");
+        let err = Config::parse("encoder = \"quicksync\"")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("use one of: auto, nvenc, vaapi, x264"),
+            "{err}"
+        );
+        let err = Config::parse("colour = \"red\"").unwrap_err().to_string();
+        assert!(!err.contains("did you mean"), "{err}");
+        assert!(!err.contains("expected one of"), "{err}");
+    }
+
+    #[test]
+    fn all_problems_are_reported() {
+        let err = Config::parse("fps = 0\nmic_volume = 9.0").unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("2 problems"), "{err}");
+        assert!(
+            err.contains("`fps`") && err.contains("`mic_volume`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn changed_keys_and_groups() {
+        let a = Config::default();
+        let b = Config {
+            fps: 30,
+            hotkey: "Super+F9".into(),
+            mic_volume: 0.5,
+            ..Config::default()
+        };
+        assert_eq!(changed_keys(&a, &b), vec!["fps", "hotkey", "mic_volume"]);
+        assert!(changed_keys(&a, &a).is_empty());
+        assert!(VIDEO_KEYS.contains(&"fps") && AUDIO_KEYS.contains(&"mic_volume"));
+        // Every key is in exactly one place: video, audio, or applied without restart.
+        let all = changed_keys(
+            &a,
+            &Config {
+                buffer_seconds: 31,
+                fps: 1,
+                bitrate: "1M".into(),
+                encoder: EncoderPref::X264,
+                nvenc_lookahead: 1,
+                nvenc_bframes: 0,
+                resolution: "2x2".into(),
+                hotkey: "F1".into(),
+                output_dir: "/x".into(),
+                audio_desktop: "none".into(),
+                audio_mic: "none".into(),
+                mic_volume: 2.0,
+                notify: false,
+                sound: false,
+                tray: false,
+            },
+        );
+        assert_eq!(all.len(), 15);
+    }
+
+    #[test]
+    fn edit_distances() {
+        assert_eq!(edit_distance("bitrat", "bitrate"), 1);
+        assert_eq!(edit_distance("", "abc"), 3);
+        assert_eq!(edit_distance("fps", "fps"), 0);
     }
 
     #[test]

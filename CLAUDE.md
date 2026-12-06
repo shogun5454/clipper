@@ -128,6 +128,21 @@ measurement.
   `clicked`). **Beware:** with xdg-utils installed, clicking Open/Edit opens real windows
   on the user's screen. Close them afterwards with `_NET_CLOSE_WINDOW`, never by killing
   `Thunar --daemon`.
+- **Live config reload** (`daemon.rs`): `watch_config_file()` runs every 2 s tick and
+  compares `config::stamp` (mtime, size). A new stamp must be seen unchanged on two
+  ticks before it is applied, so editors' truncate-then-write never applies a
+  half-written file. `clipper reload` (IPC `reload`) applies immediately.
+  `reload_config()`: an invalid file → error notification, old settings kept.
+  `config::changed_keys` → VIDEO_KEYS re-run `prepare()` (encoder re-detect, ~1 s on
+  the main thread) + `recorder.reload`; AUDIO_KEYS → `recorder.reload`; hotkey →
+  `start_hotkey()` (old `hotkey::Listener::stop()`: shutdown(2) on a dup of the X socket
+  wakes the thread, the server drops the grab; the new grab retries "taken" 5×100 ms);
+  notify/sound → `Notifier::configure`; tray → `apply_tray()`; output_dir → nothing to do.
+  The recorder's `make_spec` reads `Arc<Mutex<SpecSource {template, cfg}>>`, which a
+  reload swaps.
+- Config errors: `problems()` lists every problem (each names its key). serde's "unknown
+  field/variant" errors are rewritten by `did_you_mean` (Levenshtein): "unknown setting
+  `bitrat` (did you mean `bitrate`?)".
 - `paths.rs`: config file, tmpfs buffer dir, lock file, socket path. `process.rs`: `find_in_path`,
   `run_with_timeout` for one-shot probes.
 
@@ -432,5 +447,11 @@ Record answers to open questions and any design changes here, with dates.
   (Super+F10)" (disabled until something is recorded), Open clips folder, Edit config (with
   a one-time "changes apply after restart" notification), and Quit Clipper. Cost: +0.7 MB
   RSS, +2 threads, ~0.07% CPU when idle. Release binary 2.78 MB (ksni added ~0.7 MB).
+- 2026-12-06 (user): **config changes apply automatically on save** (plus
+  `clipper reload`). Video/audio changes restart recording (buffer starts fresh).
+- 2026-12-06: Milestone 6 done (live reload, typo suggestions, all problems at once).
+  Verified live: output_dir/hotkey/tray apply without a restart, fps restarts at
+  30 fps, a two-step editor write is applied once, and a typo keeps the old settings.
+  The user's unmodified default config was refreshed to the new header text.
 - 2026-12-06: Save sound: use the freedesktop camera-shutter if installed, else a short
   sound bundled in the binary (no extra package needed).

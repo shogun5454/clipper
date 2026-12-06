@@ -15,6 +15,7 @@ pub enum Request {
     Save,
     Status,
     Quit,
+    Reload,
 }
 
 impl Request {
@@ -23,6 +24,7 @@ impl Request {
             Request::Save => "save",
             Request::Status => "status",
             Request::Quit => "quit",
+            Request::Reload => "reload",
         }
     }
 
@@ -31,6 +33,7 @@ impl Request {
             "save" => Some(Request::Save),
             "status" => Some(Request::Status),
             "quit" => Some(Request::Quit),
+            "reload" => Some(Request::Reload),
             _ => None,
         }
     }
