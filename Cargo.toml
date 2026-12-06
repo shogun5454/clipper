@@ -1,0 +1,17 @@
+[package]
+name = "clipper"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight instant-replay clipping daemon for X11 on Void Linux"
+license = "MIT"
+
+[dependencies]
+# Added milestone by milestone (via `cargo add`, so versions are current).
+anyhow = "1.0.105"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+x11rb = { version = "0.14.0", default-features = false, features = ["randr"] }
+
+[profile.release]
+lto = "thin"
+strip = true

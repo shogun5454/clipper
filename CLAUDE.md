@@ -1,0 +1,264 @@
+# Clipper: project guide for Claude
+
+Clipper is a lightweight instant-replay clipping tool for Void Linux on X11, like
+ShadowPlay or Steam's "record the last 30 seconds". A small Rust daemon runs a
+rolling replay buffer, using the system `ffmpeg` to record into tmpfs. A global hotkey
+saves the last ~30 s as an MP4.
+
+**Key requirement:** the SAME binary and config must work unchanged on both target
+machines. Every hardware-specific choice (encoder, render node, audio source names,
+resolution) is detected at runtime, never hard-coded.
+
+## Target machines
+
+| | Current PC | Next PC |
+|---|---|---|
+| GPU | NVIDIA GTX 1050 Ti (Pascal), proprietary `nvidia` from void-repo-nonfree | AMD RX 5700 XT, Mesa + `mesa-vaapi` |
+| Encoder | `h264_nvenc` | `h264_vaapi` |
+
+Both: Void Linux (runit, xbps), X11 (no Wayland), PipeWire + pipewire-pulse, one monitor.
+
+What was observed on the current PC (2026-12-06):
+- ffmpeg 6.1.6 with `h264_nvenc`, `h264_vaapi`, and `libx264` all compiled in. A real
+  1080p60 test encode with `h264_nvenc -preset p4 -tune ll -rc cbr -b:v 12M` works.
+  Driver 580.196.07.
+- One `/dev/dri/renderD128`, which belongs to the NVIDIA card here (so VAAPI "exists" but
+  doesn't really work; the real test encode is what decides).
+- Monitor: HDMI-0 at 1920x1080, 60 Hz. 16 GB RAM, 8 threads.
+  `/run/user/1000` is a 1.6 GB tmpfs.
+- Desktop: XFCE (xfwm4, xfce4-panel, xfce4-notifyd). D-Bus has both
+  `org.freedesktop.Notifications` and `org.kde.StatusNotifierWatcher`, so SNI tray works.
+- **xfwm4 binds Alt+F10 (maximize window) and Alt+F9 (hide window) by default**, so
+  Clipper's grab of Alt+F10 conflicts on XFCE. `doctor` and the grab-failure message
+  should mention this.
+- Audio: default sink `alsa_output.pci-0000_00_1b.0.analog-stereo`, default source is
+  a **mono** USB mic `alsa_input.usb-C-Media_Electronics_Inc._USB_Microphone-00.mono-fallback`.
+- Not installed: Rust toolchain, `xdg-utils` (xdg-open), `libva-utils` (vainfo),
+  `snixembed`, `sound-theme-freedesktop` (no camera-shutter.oga).
+
+## Commands
+
+```sh
+cargo build && cargo test          # unit tests (no display/GPU needed)
+cargo clippy --all-targets -- -D warnings
+cargo fmt
+./target/debug/clipper doctor      # exit 0 = nothing FAILed
+```
+
+## Code layout
+
+- `main.rs`: CLI (hand-parsed). `doctor.rs`: diagnostics + fix hints.
+- `config.rs`: TOML config, defaults, validation. Errors always name the key/line.
+- `encoder.rs`: `Encoder` enum, all ffmpeg video args, render-node discovery, real test
+  encodes, and `select()` (auto order nvenc → vaapi → x264). The recorder must reuse
+  this, NOT duplicate the args.
+- `audio.rs`: pactl parsing and resolution of `audio_desktop`/`audio_mic`.
+- `display.rs`: x11rb + RandR. Records the primary monitor (else the first, else the root
+  window), with even width/height.
+- `paths.rs`: config file, tmpfs buffer dir, socket path. `process.rs`: `find_in_path`,
+  `run_with_timeout` for one-shot probes.
+
+## Void packaging facts (verified 2026-12-06; doctor's fix hints rely on these)
+
+- `/usr/bin/ffmpeg` with nvenc/vaapi/x264 comes from **`ffmpeg6`** (6.1). The plain `ffmpeg`
+  package is 4.4. Recommend `ffmpeg6`.
+- NVIDIA: the plain `nvidia` package is now the 595 series, which **dropped Maxwell/Pascal**
+  (GTX 9xx/10xx). Those need **`nvidia580`**, and Kepler needs `nvidia470`. doctor picks the
+  package from the PCI device id (< 0x1300 → 470, < 0x1E00 → 580, else `nvidia`).
+- pactl/paplay come from `pulseaudio-utils`, pw-play from `pipewire`, xdg-open from
+  `xdg-utils`, vainfo from `libva-utils`, plus `snixembed` and `sound-theme-freedesktop`.
+- doctor queries D-Bus with `dbus-send` (package `dbus`), so it needs no D-Bus crate.
+
+## Dependency notes
+
+- **zbus duplication:** ksni 0.3.8 uses zbus 5 (+ tokio), but notify-rust 4.19 uses zbus 6.
+  At the tray/notify milestones, pick versions that share one zbus, or send notifications
+  through zbus directly / `notify-send`. Ask the user before deciding.
+
+## Language and dependencies
+
+- Rust stable, edition 2021. Keep dependencies minimal and pure-Rust where possible.
+- Allowed crates: `x11rb` (hotkey, screen size), `ksni` (SNI tray over D-Bus),
+  `serde` + `toml` (config), `notify-rust` (notifications), `anyhow`, `log` +
+  `env_logger`, `signal-hook`. **Justify anything else and ask the user before adding
+  any big dependency.**
+- Recording and encoding: spawn the system `ffmpeg` with `std::process::Command`.
+  **Never link libav.**
+
+## Behaviour (v0.1)
+
+1. `clipper` / `clipper run`: background daemon that continuously records screen + audio into
+   a rolling replay buffer.
+2. Global hotkey (default `Super+F10`, configurable) saves the last ~30 s to
+   `~/Videos/Clips/clip_YYYY-MM-DD_HH-MM-SS.mp4`.
+3. On save: desktop notification ("Clip saved: <name>") AND a short sound.
+4. Tray icon menu: Save clip, Open clips folder (xdg-open), Edit config (xdg-open the
+   config file), Quit.
+5. IPC over a Unix socket at `$XDG_RUNTIME_DIR/clipper.sock`, falling back to
+   `/tmp/clipper-$UID.sock`. CLI: `clipper save`, `clipper status`, `clipper quit`.
+6. `clipper doctor` prints in plain language what works and what to install. It checks:
+   - ffmpeg present + version
+   - which of h264_nvenc / h264_vaapi / libx264 ACTUALLY work (real 1 s test encode,
+     not a grep of `ffmpeg -encoders`)
+   - /dev/dri/renderD* present; `vainfo` output if available
+   - nvidia driver loaded
+   - PipeWire/pulse reachable; default sink monitor + default mic names
+   - DISPLAY set and the detected resolution
+   - notification daemon on D-Bus; SNI tray host (StatusNotifierWatcher) on D-Bus
+   - clips folder writable
+   - every failure shows the exact `xbps-install` command that fixes it
+
+## Video
+
+- Capture: `x11grab` of the whole single monitor at native resolution (detected at startup
+  via x11rb), 60 fps, cursor drawn.
+- Codec: always H.264 (Discord/browser compatibility). Default **20 Mbps CBR**.
+- Encoder auto-selection: the first one that passes a real test encode:
+  1. `h264_nvenc`: `-c:v h264_nvenc -preset p4 -tune ll -rc cbr -b:v 20M`. Feed x11grab's
+     `bgr0` straight in so the RGB→YUV conversion happens on the GPU (no CPU `format=`).
+  2. `h264_vaapi`: `-vaapi_device /dev/dri/renderDXXX -vf hwupload,scale_vaapi=format=nv12 -c:v h264_vaapi -b:v 20M`
+     (upload RGB, convert on the GPU; auto-pick the render node that actually works).
+     If a driver rejects RGB upload, fall back to the spec's CPU `format=nv12,hwupload`.
+  3. `libx264 -preset veryfast -tune zerolatency`, plus a warning notification that CPU
+     encoding is in use.
+  Config can force one: `encoder = "auto" | "nvenc" | "vaapi" | "x264"`.
+- Keyframe every 2 s (`-force_key_frames "expr:gte(t,n_forced*2)"` or a matching GOP) so
+  segments cut cleanly.
+
+## Audio
+
+- Desktop (default sink's `.monitor`) + default mic, through ffmpeg's `pulse` input
+  (works with pipewire-pulse). Resolve real names at startup (`pactl get-default-sink`
+  → `<sink>.monitor`, `pactl get-default-source`). Both can be overridden in config.
+- Mix into ONE AAC stereo track (`amix`, ~160 kbps). Mic volume configurable.
+  Note: use `amix ... normalize=0` (or equivalent), because by default amix halves each input.
+  The mic may be mono, so upmix it to the centre.
+- If the mic or desktop source is missing, keep recording with whatever is available and
+  warn once. **Never fail to start because of audio.**
+
+## Replay buffer
+
+- ffmpeg `segment` muxer writes ~2 s MPEG-TS segments into tmpfs:
+  `$XDG_RUNTIME_DIR/clipper/`, else `/dev/shm/clipper-$UID/`. Nothing touches the SSD while
+  idle. At 20 Mbps the target RAM is ~80 MB (bitrate × ~32 s).
+- The daemon prunes segments older than buffer length + a small margin.
+- Save: take the newest segments covering ≥ buffer_seconds. Concat with stream copy (no
+  re-encode, `aac_adtstoasc`) and write MP4 with `+faststart`. This must take well under 1 s.
+  A keyframe-aligned clip of 30–32 s is fine. Never include the segment ffmpeg is
+  still writing.
+- Write to a temp file in the output dir, then rename into place, so a half-written clip
+  never appears.
+- Watchdog: if ffmpeg exits unexpectedly, log its stderr, notify, and restart with backoff.
+  Saving while recording is down gives a clear error notification.
+- Clean shutdown on SIGINT/SIGTERM/Quit: send `q` on ffmpeg's stdin, kill after a timeout,
+  and remove the tmpfs segments and the socket.
+- Single instance: check the socket/lockfile before starting.
+
+## Hotkey
+
+- x11rb `XGrabKey` on the root window, grabbed with every NumLock/CapsLock/ScrollLock mask
+  combination.
+- Parse from config, e.g. `hotkey = "Super+F10"`. Modifiers are Ctrl, Shift, Alt, Super,
+  plus key names.
+- If the grab fails (key owned by another app), print and notify a clear message that
+  suggests binding `clipper save` in the WM/sxhkd instead.
+- Debounce so that holding the key doesn't save multiple clips.
+
+## Tray
+
+- `ksni` (StatusNotifierItem). Many X11 bars (i3bar, polybar, stalonetray, some WMs) only
+  support XEmbed. `doctor` detects a missing SNI host and suggests `snixembed`.
+- Optional (`tray = true/false`); the daemon must work fine without it.
+- Icon: a bundled small icon or the freedesktop name `media-record`.
+
+## Notifications and sound
+
+- notify-rust over D-Bus. No notification daemon → log it and continue.
+- Sound: a short bundled sound, or `/usr/share/sounds/freedesktop/stereo/camera-shutter.oga`
+  if present, played with `pw-play`, falling back to `paplay`. Configurable on/off.
+
+## Config
+
+`~/.config/clipper/clipper.toml`, created with commented defaults on first run. Every
+option is documented inline. An invalid config gives a clear error naming the bad key,
+never a panic.
+
+```toml
+buffer_seconds = 30
+fps = 60
+bitrate = "20M"
+encoder = "auto"          # auto | nvenc | vaapi | x264
+resolution = "auto"       # or "1920x1080"
+hotkey = "Super+F10"
+output_dir = "~/Videos/Clips"
+audio_desktop = "auto"    # or a pulse source name
+audio_mic = "auto"        # or a source name, or "none"
+mic_volume = 1.0
+notify = true
+sound = true
+tray = true
+```
+
+## Quality bar
+
+- The daemon (excluding ffmpeg) is essentially idle: no busy loops, and no polling faster
+  than needed.
+- Errors are human-readable. **No `unwrap()`/`expect()` on anything that can fail at
+  runtime.**
+- Unit tests: config parsing, hotkey parsing, segment selection/pruning, and ffmpeg argument
+  building for each encoder.
+- Dev mode `clipper run --test-source` uses lavfi `testsrc2` + `sine` instead of
+  x11grab/pulse, so record → save can be tested without a display/GPU. Verify with ffprobe
+  that a save gives a playable ~30 s MP4.
+- `cargo clippy` clean (no warnings) and `cargo fmt`.
+
+## Docs (README.md)
+
+- One-paragraph description.
+- Void install per GPU. NVIDIA: `void-repo-nonfree`, `nvidia`, and an ffmpeg with nvenc.
+  AMD: `mesa-vaapi`, `libva-utils`. Common: `ffmpeg pipewire libnotify`, plus Rust via
+  rustup or xbps. Run `clipper doctor` first.
+- Autostart in an X session (`.xinitrc` / WM autostart). Explain why it must NOT be a system
+  runit service: it needs DISPLAY and the user's audio session.
+- Config reference.
+- Troubleshooting: hotkey not firing, no tray icon (snixembed), black/no video, no audio,
+  CPU fallback in use.
+- Swapping GPUs: just run `clipper doctor` on the new PC; nothing else changes.
+
+## How to work
+
+1. Build in this order. `doctor` comes FIRST, and the user runs it on their machine
+   before the recorder is built.
+   doctor → recorder + buffer (test with `--test-source`) → save + IPC → hotkey →
+   notifications/sound → tray → config polish → README.
+2. After each milestone: run the tests + clippy + fmt, tell the user exactly what to try on
+   their machine, and commit.
+3. Ask before adding big dependencies or changing any design decision in this file.
+
+## Out of scope for v0.1 (future ideas)
+
+- Wayland / PipeWire screencast portal capture
+- kmsgrab / NvFBC for lower capture overhead
+- Multi-monitor capture / monitor selection
+- Separate audio tracks (desktop vs mic)
+- HEVC / AV1
+- Clip trimming GUI
+- Settings window
+- Discord-size re-encode (e.g. fit under 10 MB)
+
+## Decisions log
+
+Record answers to open questions and any design changes here, with dates.
+
+- 2026-12-06: Default hotkey is **Super+F10** (was Alt+F10), because xfwm4 binds Alt+F10 by
+  default. Error messages/doctor still mention the XFCE conflict if a user picks Alt+F10.
+- 2026-12-06: Default bitrate is **20M CBR** (was 12M) for better fast-motion quality on
+  Pascal NVENC. This accepts ~80 MB RAM for the buffer and ~76 MB per 30 s clip.
+- 2026-12-06: RGB→YUV conversion is done **on the GPU** for nvenc (bgr0 input) and vaapi
+  (`hwupload,scale_vaapi=format=nv12`). x264 converts on the CPU as before.
+- 2026-12-06: Mic stays **on by default** (`audio_mic = "auto"`), as in the spec.
+- 2026-12-06: No `clap`. The CLI is parsed by hand (only run/save/status/quit/doctor and
+  `--test-source`).
+- 2026-12-06: Milestone 0 (`doctor`) done; all checks pass on the GTX 1050 Ti PC.
+- 2026-12-06: Save sound: use the freedesktop camera-shutter if installed, else a short
+  sound bundled in the binary (no extra package needed).

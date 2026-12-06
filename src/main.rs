@@ -1,0 +1,117 @@
+//! Clipper: instant-replay clipping for X11.
+
+mod audio;
+mod config;
+mod display;
+mod doctor;
+mod encoder;
+mod paths;
+mod process;
+
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+Clipper: save the last 30 seconds of your screen with a hotkey.
+
+Usage:
+  clipper [run] [--test-source]   start the replay-buffer daemon
+  clipper save                    save a clip from the running daemon
+  clipper status                  show the daemon's status
+  clipper quit                    stop the daemon
+  clipper doctor                  check this machine and explain what to fix
+  clipper --help | --version
+
+Config: ~/.config/clipper/clipper.toml";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Cmd {
+    Run { test_source: bool },
+    Save,
+    Status,
+    Quit,
+    Doctor,
+    Help,
+    Version,
+}
+
+fn parse_args(args: &[String]) -> Result<Cmd, String> {
+    let mut words: Vec<&str> = args.iter().map(String::as_str).collect();
+    if words.iter().any(|a| matches!(*a, "-h" | "--help" | "help")) {
+        return Ok(Cmd::Help);
+    }
+    if words.iter().any(|a| matches!(*a, "-V" | "--version")) {
+        return Ok(Cmd::Version);
+    }
+    let test_source = if let Some(i) = words.iter().position(|a| *a == "--test-source") {
+        words.remove(i);
+        true
+    } else {
+        false
+    };
+    let cmd = match words.as_slice() {
+        [] | ["run"] => Cmd::Run { test_source },
+        ["save"] => Cmd::Save,
+        ["status"] => Cmd::Status,
+        ["quit"] => Cmd::Quit,
+        ["doctor"] => Cmd::Doctor,
+        [other, ..] if words.len() == 1 => return Err(format!("unknown command `{other}`")),
+        _ => return Err(format!("unexpected arguments: {}", words.join(" "))),
+    };
+    if test_source && !matches!(cmd, Cmd::Run { .. }) {
+        return Err("--test-source only works with `clipper run`".into());
+    }
+    Ok(cmd)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = match parse_args(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("clipper: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match cmd {
+        Cmd::Help => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Cmd::Version => {
+            println!("clipper {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Cmd::Doctor => ExitCode::from(u8::try_from(doctor::run()).unwrap_or(1)),
+        Cmd::Run { .. } | Cmd::Save | Cmd::Status | Cmd::Quit => {
+            eprintln!(
+                "clipper: this command is not implemented yet (only `clipper doctor` is, so far)"
+            );
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> Result<Cmd, String> {
+        let v: Vec<String> = s.split_whitespace().map(String::from).collect();
+        parse_args(&v)
+    }
+
+    #[test]
+    fn cli_parsing() {
+        assert_eq!(p(""), Ok(Cmd::Run { test_source: false }));
+        assert_eq!(p("run"), Ok(Cmd::Run { test_source: false }));
+        assert_eq!(p("run --test-source"), Ok(Cmd::Run { test_source: true }));
+        assert_eq!(p("--test-source"), Ok(Cmd::Run { test_source: true }));
+        assert_eq!(p("save"), Ok(Cmd::Save));
+        assert_eq!(p("doctor"), Ok(Cmd::Doctor));
+        assert_eq!(p("status --help"), Ok(Cmd::Help));
+        assert_eq!(p("-V"), Ok(Cmd::Version));
+        assert!(p("bogus").is_err());
+        assert!(p("save now").is_err());
+        assert!(p("save --test-source").is_err());
+    }
+}
