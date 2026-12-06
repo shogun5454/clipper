@@ -167,8 +167,7 @@ impl Buffer {
 
     /// Remove everything, including the directory itself (on shutdown).
     pub fn remove(&self) {
-        self.clear();
-        if let Err(e) = std::fs::remove_dir(&self.dir) {
+        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 log::warn!("could not remove {}: {e}", self.dir.display());
             }

@@ -88,6 +88,20 @@ fn join_reader(h: Option<thread::JoinHandle<String>>) -> String {
     h.and_then(|h| h.join().ok()).unwrap_or_default()
 }
 
+/// Make a long-running child die when the daemon dies (even by SIGKILL), via
+/// PR_SET_PDEATHSIG. Note: the signal fires when the *thread* that spawned the child
+/// exits, so only use this from threads that live as long as the daemon.
+pub fn die_with_parent(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: prctl is async-signal-safe; nothing else runs between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+}
+
 /// The most useful line of ffmpeg's (or any tool's) stderr: the last non-empty line,
 /// skipping ffmpeg's generic trailer lines that carry no information.
 pub fn last_meaningful_line(stderr: &str) -> String {

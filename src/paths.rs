@@ -62,7 +62,6 @@ pub fn lock_file() -> PathBuf {
 }
 
 /// The daemon's control socket.
-#[allow(dead_code)] // used from milestone 2 (IPC)
 pub fn socket_path() -> PathBuf {
     match runtime_dir() {
         Some(dir) => dir.join("clipper.sock"),

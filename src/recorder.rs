@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::buffer::Buffer;
 use crate::encoder::{Encoder, VideoParams, KEYFRAME_SECONDS};
+use crate::process::die_with_parent;
 
 pub const AUDIO_BITRATE: &str = "160k";
 const AUDIO_RATE: &str = "48000";
@@ -213,6 +214,10 @@ pub enum RecEvent {
         stderr_tail: Vec<String>,
         retry_in: Duration,
     },
+    /// We restarted ffmpeg on purpose (e.g. the audio device changed).
+    Reloading {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,13 +228,21 @@ pub enum RecState {
     Stopped,
 }
 
+/// Why the daemon is killing ffmpeg itself.
+struct KillReason {
+    reason: String,
+    /// A deliberate restart (no backoff, not an error) rather than a failure like a stall.
+    planned: bool,
+}
+
 struct Shared {
     state: RecState,
     pid: Option<u32>,
     stdin: Option<ChildStdin>,
     stopping: bool,
-    /// Why we are killing ffmpeg ourselves (e.g. stall), reported instead of the exit code.
-    kill_reason: Option<String>,
+    kill: Option<KillReason>,
+    /// The spec of the current (or most recent) ffmpeg run.
+    current: Option<RecordSpec>,
 }
 
 pub struct Recorder {
@@ -246,13 +259,18 @@ fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 
 impl Recorder {
     /// Spawn the supervisor thread, which starts ffmpeg and keeps it running.
-    pub fn start(spec: RecordSpec, on_event: impl Fn(RecEvent) + Send + 'static) -> Recorder {
+    /// `make_spec` is called before every (re)start, so it can re-resolve audio devices.
+    pub fn start(
+        make_spec: impl FnMut() -> RecordSpec + Send + 'static,
+        on_event: impl Fn(RecEvent) + Send + 'static,
+    ) -> Recorder {
         let shared = Arc::new(Mutex::new(Shared {
             state: RecState::Starting,
             pid: None,
             stdin: None,
             stopping: false,
-            kill_reason: None,
+            kill: None,
+            current: None,
         }));
         let (wake_tx, wake_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
@@ -262,7 +280,7 @@ impl Recorder {
         let thread = thread::Builder::new()
             .name("recorder".into())
             .spawn(move || {
-                supervise(&spec, &sh, &wake_rx, &on_event);
+                supervise(make_spec, &sh, &wake_rx, &on_event);
                 lock(&sh).state = RecState::Stopped;
                 let _ = done_tx.send(());
             })
@@ -284,12 +302,29 @@ impl Recorder {
         lock(&self.shared).state.clone()
     }
 
-    /// Kill the current ffmpeg (e.g. it stalled); the supervisor restarts it.
+    /// The spec ffmpeg is currently running with.
+    pub fn current_spec(&self) -> Option<RecordSpec> {
+        lock(&self.shared).current.clone()
+    }
+
+    /// ffmpeg is stuck: kill it hard; the supervisor restarts it with backoff.
     pub fn restart(&self, reason: &str) {
+        self.kill(reason, false, libc::SIGKILL);
+    }
+
+    /// Restart on purpose (new audio device...): immediately, without backoff.
+    pub fn reload(&self, reason: &str) {
+        self.kill(reason, true, libc::SIGTERM);
+    }
+
+    fn kill(&self, reason: &str, planned: bool, sig: libc::c_int) {
         let mut sh = lock(&self.shared);
         if let Some(pid) = sh.pid {
-            sh.kill_reason = Some(reason.to_string());
-            signal(pid, libc::SIGKILL);
+            sh.kill = Some(KillReason {
+                reason: reason.to_string(),
+                planned,
+            });
+            signal(pid, sig);
         }
     }
 
@@ -333,25 +368,30 @@ fn signal(pid: u32, sig: libc::c_int) {
 }
 
 fn supervise(
-    spec: &RecordSpec,
+    mut make_spec: impl FnMut() -> RecordSpec,
     shared: &Mutex<Shared>,
     wake: &Receiver<()>,
     on_event: &dyn Fn(RecEvent),
 ) {
     let mut backoff = BACKOFF_START;
-    let args = ffmpeg_args(spec);
-    log::debug!("ffmpeg {}", shell_words(&args));
     loop {
         if lock(shared).stopping {
             return;
         }
+        let spec = make_spec();
+        let args = ffmpeg_args(&spec);
+        log::debug!("ffmpeg {}", shell_words(&args));
         // Each run starts with an empty buffer, so segments never mix runs.
         spec.buffer.clear();
-        lock(shared).state = RecState::Starting;
+        {
+            let mut sh = lock(shared);
+            sh.state = RecState::Starting;
+            sh.current = Some(spec.clone());
+        }
         let started = Instant::now();
 
-        let (reason, tail) = match spawn_ffmpeg(&spec.ffmpeg, &args) {
-            Err(e) => (format!("could not start ffmpeg: {e}"), Vec::new()),
+        let (reason, tail, planned) = match spawn_ffmpeg(&spec.ffmpeg, &args) {
+            Err(e) => (format!("could not start ffmpeg: {e}"), Vec::new(), false),
             Ok(mut child) => {
                 let pid = child.id();
                 let tail = Arc::new(Mutex::new(VecDeque::new()));
@@ -363,7 +403,7 @@ fn supervise(
                     let mut sh = lock(shared);
                     sh.pid = Some(pid);
                     sh.stdin = child.stdin.take();
-                    sh.kill_reason = None;
+                    sh.kill = None;
                     sh.state = RecState::Recording { since: started };
                     // Raced with stop(): ask this fresh ffmpeg to quit too.
                     if sh.stopping {
@@ -374,26 +414,35 @@ fn supervise(
                 }
                 on_event(RecEvent::Started { pid });
                 let status = child.wait();
-                let kill_reason = {
+                let kill = {
                     let mut sh = lock(shared);
                     sh.pid = None;
                     sh.stdin = None;
-                    sh.kill_reason.take()
+                    sh.kill.take()
                 };
                 if let Some(r) = reader {
                     let _ = r.join();
                 }
                 let tail: Vec<String> = lock_tail(&tail).iter().cloned().collect();
-                let reason = kill_reason.unwrap_or_else(|| match status {
-                    Ok(s) => format!("ffmpeg exited unexpectedly ({s})"),
-                    Err(e) => format!("lost track of ffmpeg: {e}"),
-                });
-                (reason, tail)
+                match kill {
+                    Some(k) => (k.reason, tail, k.planned),
+                    None => {
+                        let reason = match status {
+                            Ok(s) => format!("ffmpeg exited unexpectedly ({s})"),
+                            Err(e) => format!("lost track of ffmpeg: {e}"),
+                        };
+                        (reason, tail, false)
+                    }
+                }
             }
         };
 
         if lock(shared).stopping {
             return;
+        }
+        if planned {
+            on_event(RecEvent::Reloading { reason });
+            continue;
         }
         if started.elapsed() >= HEALTHY_RUN {
             backoff = BACKOFF_START;
@@ -416,21 +465,14 @@ fn supervise(
 }
 
 fn spawn_ffmpeg(ffmpeg: &PathBuf, args: &[String]) -> std::io::Result<Child> {
-    use std::os::unix::process::CommandExt;
     let mut cmd = Command::new(ffmpeg);
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    // SAFETY: prctl is async-signal-safe; nothing else runs between fork and exec.
-    // If the daemon dies (even SIGKILL), the kernel sends ffmpeg SIGTERM, so it never
-    // keeps filling the tmpfs on its own.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-            Ok(())
-        });
-    }
+    // If the daemon dies (even SIGKILL), ffmpeg gets SIGTERM instead of filling the tmpfs
+    // forever on its own.
+    die_with_parent(&mut cmd);
     cmd.spawn()
 }
 

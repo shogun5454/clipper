@@ -7,9 +7,11 @@ mod daemon;
 mod display;
 mod doctor;
 mod encoder;
+mod ipc;
 mod paths;
 mod process;
 mod recorder;
+mod save;
 
 use std::process::ExitCode;
 
@@ -100,11 +102,30 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Cmd::Save | Cmd::Status | Cmd::Quit => {
-            eprintln!(
-                "clipper: this command is not implemented yet (coming with IPC, milestone 2)"
-            );
-            ExitCode::from(2)
+        Cmd::Save => client(ipc::Request::Save),
+        Cmd::Status => client(ipc::Request::Status),
+        Cmd::Quit => client(ipc::Request::Quit),
+    }
+}
+
+/// Run a CLI command against the daemon and print its answer.
+fn client(req: ipc::Request) -> ExitCode {
+    match ipc::send(&paths::socket_path(), req) {
+        Ok(reply) if reply.ok => {
+            println!("{}", reply.message);
+            ExitCode::SUCCESS
+        }
+        Ok(reply) => {
+            eprintln!("{}", reply.message);
+            ExitCode::FAILURE
+        }
+        Err(ipc::ClientError::NotRunning) => {
+            eprintln!("Clipper is not running. Start it with `clipper` (or `clipper run`).");
+            ExitCode::FAILURE
+        }
+        Err(ipc::ClientError::Other(e)) => {
+            eprintln!("clipper: {e:#}");
+            ExitCode::FAILURE
         }
     }
 }

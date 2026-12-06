@@ -1,28 +1,49 @@
 //! `clipper run`: the background daemon.
+//!
+//! One main thread owns all state and reacts to [`Event`]s sent by small helper threads
+//! (signals, IPC accept loop, recorder supervisor, audio watcher, save workers). It wakes
+//! at most once per segment (2 s) for housekeeping; otherwise it sleeps.
 
 use anyhow::{bail, Context, Result};
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, Write};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::audio::{self, Resolved};
-use crate::buffer::Buffer;
+use crate::buffer::{self, Buffer};
 use crate::config::{self, Config, Resolution};
 use crate::display;
 use crate::encoder::{self, EncoderKind, KEYFRAME_SECONDS};
+use crate::ipc::{self, Reply, Request};
 use crate::paths;
 use crate::process::find_in_path;
 use crate::recorder::{AudioSource, RecEvent, RecState, RecordSpec, Recorder, VideoSource};
+use crate::save::{self, SaveJob, Saved};
 
 /// If ffmpeg finishes no segment for this long, it is considered stuck and restarted.
 const STALL_TIMEOUT: Duration = Duration::from_secs(12);
 /// Default size for `--test-source` when `resolution = "auto"`.
 const TEST_SIZE: (u32, u32) = (1920, 1080);
+/// Audio events come in bursts; act once things have been quiet this long.
+const AUDIO_DEBOUNCE: Duration = Duration::from_millis(500);
+/// How long shutdown waits for saves that are still being written.
+const SAVE_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 enum Event {
     Signal(i32),
     Recorder(RecEvent),
+    Client(Request, UnixStream),
+    SaveDone {
+        output: PathBuf,
+        result: Result<Saved>,
+        short_note: Option<String>,
+        client: Option<UnixStream>,
+    },
+    AudioChanged,
 }
 
 /// Holds an exclusive flock on the lock file for the daemon's lifetime. The kernel drops
@@ -68,6 +89,13 @@ impl InstanceLock {
     }
 }
 
+/// Everything about the recording that doesn't change between ffmpeg restarts.
+struct Setup {
+    template: RecordSpec,
+    test_source: bool,
+    description: String,
+}
+
 pub fn run(test_source: bool) -> Result<()> {
     match config::ensure_exists() {
         Ok(Some(path)) => log::info!("created default config {}", path.display()),
@@ -76,13 +104,89 @@ pub fn run(test_source: bool) -> Result<()> {
     }
     let (cfg, _) = Config::load()?;
     let _lock = InstanceLock::acquire()?;
-
-    let ffmpeg = find_in_path("ffmpeg")
-        .context("ffmpeg is not installed (sudo xbps-install -S ffmpeg6); run `clipper doctor`")?;
     let buffer = Buffer::new(paths::buffer_dir());
     buffer.create()?;
 
-    // --- video source
+    // Open the control socket first, so `clipper save/status` during the ~1 s of encoder
+    // detection get "starting" instead of "not running".
+    let (tx, rx) = mpsc::channel::<Event>();
+    spawn_signal_thread(tx.clone())?;
+    let socket = paths::socket_path();
+    {
+        let tx = tx.clone();
+        ipc::listen(&socket, move |req, stream| {
+            let _ = tx.send(Event::Client(req, stream));
+        })?;
+    }
+    let setup = match prepare(&cfg, &buffer, test_source) {
+        Ok(s) => s,
+        Err(e) => {
+            // Tell anyone who asked in the meantime, then clean up.
+            while let Ok(ev) = rx.try_recv() {
+                if let Event::Client(_, stream) = ev {
+                    ipc::respond(
+                        stream,
+                        &Reply::err(format!("Clipper failed to start: {e:#}")),
+                    );
+                }
+            }
+            let _ = std::fs::remove_file(&socket);
+            buffer.remove();
+            return Err(e);
+        }
+    };
+    log::info!("{}", setup.description);
+    if !test_source && find_in_path("pactl").is_some() {
+        let tx = tx.clone();
+        if let Err(e) = audio::watch(move || {
+            let _ = tx.send(Event::AudioChanged);
+        }) {
+            log::warn!("{e:#}; audio device changes won't be followed");
+        }
+    }
+
+    let recorder = {
+        let template = setup.template.clone();
+        let cfg = cfg.clone();
+        let tx = tx.clone();
+        Recorder::start(
+            move || with_audio(&template, &cfg, test_source),
+            move |e| {
+                let _ = tx.send(Event::Recorder(e));
+            },
+        )
+    };
+
+    let mut daemon = Daemon {
+        cfg,
+        setup,
+        buffer,
+        recorder,
+        tx,
+        started: Instant::now(),
+        announced_full: false,
+        audio_check_at: None,
+        saving: HashSet::new(),
+        save_counter: 0,
+        last_clip: None,
+    };
+    let quit_client = daemon.event_loop(&rx);
+    daemon.shutdown(&rx);
+    if let Err(e) = std::fs::remove_file(&socket) {
+        log::debug!("could not remove {}: {e}", socket.display());
+    }
+    log::info!("stopped");
+    if let Some(stream) = quit_client {
+        ipc::respond(stream, &Reply::ok("Clipper stopped."));
+    }
+    Ok(())
+}
+
+/// Detect the video source and encoder (once, at startup).
+fn prepare(cfg: &Config, buffer: &Buffer, test_source: bool) -> Result<Setup> {
+    let ffmpeg = find_in_path("ffmpeg")
+        .context("ffmpeg is not installed (sudo xbps-install -S ffmpeg6); run `clipper doctor`")?;
+
     let (source, capture) = if test_source {
         let (w, h) = match cfg.resolution() {
             Resolution::Fixed { width, height } => (width, height),
@@ -119,7 +223,6 @@ pub fn run(test_source: bool) -> Result<()> {
     };
     let (enc_w, enc_h) = output_size.unwrap_or(capture);
 
-    // --- encoder
     let params = cfg.video_params();
     let det = encoder::detect(
         &ffmpeg,
@@ -149,139 +252,428 @@ pub fn run(test_source: bool) -> Result<()> {
         );
     }
 
-    // --- audio
+    let description = format!(
+        "video: {enc_w}x{enc_h} @ {} fps, {}, {enc}; last {} s kept in {}",
+        params.fps,
+        cfg.bitrate,
+        cfg.buffer_seconds,
+        buffer.dir.display()
+    );
+    let template = RecordSpec {
+        ffmpeg,
+        encoder: enc,
+        video: params,
+        source,
+        output_size,
+        desktop: None,
+        mic: None,
+        mic_volume: cfg.mic_volume,
+        buffer: buffer.clone(),
+        list_size: cfg.buffer_seconds / KEYFRAME_SECONDS + 6,
+    };
+    Ok(Setup {
+        template,
+        test_source,
+        description,
+    })
+}
+
+/// The template plus freshly resolved audio sources (called before every ffmpeg start).
+fn with_audio(template: &RecordSpec, cfg: &Config, test_source: bool) -> RecordSpec {
     let (desktop, mic) = if test_source {
         let tone =
             |setting: &str, freq| (setting.trim() != "none").then_some(AudioSource::Tone(freq));
         (tone(&cfg.audio_desktop, 440), tone(&cfg.audio_mic, 660))
     } else {
-        resolve_audio(&cfg)
+        resolve_audio(cfg)
     };
-
-    // Keep one extra segment beyond what a save needs, so pruning never races a save.
-    let keep_seconds = f64::from(cfg.buffer_seconds + 2 * KEYFRAME_SECONDS);
-    let list_size = cfg.buffer_seconds / KEYFRAME_SECONDS + 6;
-    let spec = RecordSpec {
-        ffmpeg,
-        encoder: enc.clone(),
-        video: params,
-        source,
-        output_size,
+    RecordSpec {
         desktop,
         mic,
-        mic_volume: cfg.mic_volume,
-        buffer: buffer.clone(),
-        list_size,
-    };
-    log::info!(
-        "recording {enc_w}x{enc_h} @ {} fps, {} with {enc}; audio: {}; last {} s kept in {}",
-        params.fps,
-        cfg.bitrate,
-        describe_audio(&spec),
-        cfg.buffer_seconds,
-        buffer.dir.display()
-    );
+        ..template.clone()
+    }
+}
 
-    // --- event loop
-    let (tx, rx) = mpsc::channel::<Event>();
+fn spawn_signal_thread(tx: Sender<Event>) -> Result<()> {
     let mut signals = signal_hook::iterator::Signals::new([
         signal_hook::consts::SIGINT,
         signal_hook::consts::SIGTERM,
         signal_hook::consts::SIGHUP,
     ])
     .context("could not install signal handlers")?;
-    let sig_tx = tx.clone();
     std::thread::Builder::new()
         .name("signals".into())
         .spawn(move || {
-            if let Some(sig) = signals.forever().next() {
-                let _ = sig_tx.send(Event::Signal(sig));
+            for sig in signals.forever() {
+                if tx.send(Event::Signal(sig)).is_err() {
+                    break;
+                }
             }
         })
         .context("could not start the signal thread")?;
+    Ok(())
+}
 
-    let rec_tx = tx;
-    let recorder = Recorder::start(spec, move |e| {
-        let _ = rec_tx.send(Event::Recorder(e));
-    });
+struct Daemon {
+    cfg: Config,
+    setup: Setup,
+    buffer: Buffer,
+    recorder: Recorder,
+    tx: Sender<Event>,
+    started: Instant,
+    announced_full: bool,
+    /// When to re-check audio devices (debounced after `pactl subscribe` events).
+    audio_check_at: Option<Instant>,
+    /// Clips being written right now (their final paths), so names never collide.
+    saving: HashSet<PathBuf>,
+    save_counter: u64,
+    last_clip: Option<PathBuf>,
+}
 
-    let tick = Duration::from_secs(u64::from(KEYFRAME_SECONDS));
-    let mut last_housekeeping = Instant::now();
-    let mut announced_full = false;
-    loop {
-        match rx.recv_timeout(tick) {
-            Ok(Event::Signal(sig)) => {
-                log::info!("received {}, shutting down", signal_name(sig));
-                break;
+impl Daemon {
+    fn keep_seconds(&self) -> f64 {
+        // One extra segment beyond what a save needs.
+        f64::from(self.cfg.buffer_seconds + 2 * KEYFRAME_SECONDS)
+    }
+
+    /// Runs until a signal or `quit`. Returns the client that asked to quit, if any.
+    fn event_loop(&mut self, rx: &Receiver<Event>) -> Option<UnixStream> {
+        let tick = Duration::from_secs(u64::from(KEYFRAME_SECONDS));
+        let mut next_housekeeping = Instant::now() + tick;
+        loop {
+            let now = Instant::now();
+            let mut wake_at = next_housekeeping;
+            if let Some(t) = self.audio_check_at {
+                wake_at = wake_at.min(t);
             }
-            Ok(Event::Recorder(RecEvent::Started { pid })) => {
-                log::info!("recording started (ffmpeg pid {pid})");
-                announced_full = false;
+            match rx.recv_timeout(wake_at.saturating_duration_since(now)) {
+                Ok(Event::Signal(sig)) => {
+                    log::info!("received {}, shutting down", signal_name(sig));
+                    return None;
+                }
+                Ok(Event::Client(Request::Quit, stream)) => {
+                    log::info!("quit requested, shutting down");
+                    return Some(stream);
+                }
+                Ok(Event::Client(Request::Save, stream)) => self.start_save(Some(stream)),
+                Ok(Event::Client(Request::Status, stream)) => {
+                    ipc::respond(stream, &Reply::ok(self.status()))
+                }
+                Ok(Event::SaveDone {
+                    output,
+                    result,
+                    short_note,
+                    client,
+                }) => self.finish_save(&output, result, short_note, client),
+                Ok(Event::Recorder(e)) => self.on_recorder_event(e),
+                Ok(Event::AudioChanged) => {
+                    self.audio_check_at = Some(Instant::now() + AUDIO_DEBOUNCE);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return None,
             }
-            Ok(Event::Recorder(RecEvent::Died {
+            let now = Instant::now();
+            if self.audio_check_at.is_some_and(|t| now >= t) {
+                self.audio_check_at = None;
+                self.check_audio_devices();
+            }
+            if now >= next_housekeeping {
+                next_housekeeping = now + tick;
+                self.housekeeping();
+            }
+        }
+    }
+
+    fn on_recorder_event(&mut self, e: RecEvent) {
+        match e {
+            RecEvent::Started { pid } => {
+                let audio = self
+                    .recorder
+                    .current_spec()
+                    .map(|s| describe_audio(&s))
+                    .unwrap_or_default();
+                log::info!("recording (ffmpeg pid {pid}); audio: {audio}");
+                self.announced_full = false;
+            }
+            RecEvent::Reloading { reason } => log::info!("{reason}; restarting recording"),
+            RecEvent::Died {
                 reason,
                 stderr_tail,
                 retry_in,
-            })) => {
+            } => {
                 log::error!("{reason}; restarting in {} s", retry_in.as_secs());
                 for line in stderr_tail {
                     log::error!("  ffmpeg: {line}");
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-        if last_housekeeping.elapsed() >= tick {
-            last_housekeeping = Instant::now();
-            housekeeping(&recorder, &buffer, &cfg, keep_seconds, &mut announced_full);
         }
     }
 
-    recorder.stop();
-    buffer.remove();
-    log::info!("stopped");
-    Ok(())
-}
-
-/// Runs once per segment period: prune old segments and detect a stuck ffmpeg.
-fn housekeeping(
-    recorder: &Recorder,
-    buffer: &Buffer,
-    cfg: &Config,
-    keep_seconds: f64,
-    announced_full: &mut bool,
-) {
-    let RecState::Recording { since } = recorder.state() else {
-        return;
-    };
-    let removed = buffer.prune(keep_seconds);
-    let completed = buffer.completed();
-    let buffered = crate::buffer::total_duration(&completed);
-    log::debug!(
-        "buffer: {buffered:.1} s in {} segments, {} MB, pruned {removed}",
-        completed.len(),
-        buffer.disk_usage() / 1_000_000
-    );
-    if !*announced_full && buffered >= f64::from(cfg.buffer_seconds) {
-        *announced_full = true;
-        log::info!(
-            "replay buffer full: {buffered:.0} s ready to save ({} MB in RAM)",
-            buffer.disk_usage() / 1_000_000
+    /// Once per segment period: prune old segments and detect a stuck ffmpeg.
+    fn housekeeping(&mut self) {
+        let RecState::Recording { since } = self.recorder.state() else {
+            return;
+        };
+        let removed = self.buffer.prune(self.keep_seconds());
+        let completed = self.buffer.completed();
+        let buffered = buffer::total_duration(&completed);
+        log::debug!(
+            "buffer: {buffered:.1} s in {} segments, {} MB, pruned {removed}",
+            completed.len(),
+            self.buffer.disk_usage() / 1_000_000
         );
+        if !self.announced_full && buffered >= f64::from(self.cfg.buffer_seconds) {
+            self.announced_full = true;
+            log::info!(
+                "replay buffer full: {buffered:.0} s ready to save ({} MB in RAM)",
+                self.buffer.disk_usage() / 1_000_000
+            );
+        }
+        if since.elapsed() >= STALL_TIMEOUT {
+            let stale = self
+                .buffer
+                .last_update()
+                .and_then(|t| SystemTime::now().duration_since(t).ok())
+                .is_none_or(|age| age >= STALL_TIMEOUT);
+            if stale {
+                // Logged when the supervisor reports the exit.
+                self.recorder.restart(&format!(
+                    "ffmpeg stalled (no new video for {} s)",
+                    STALL_TIMEOUT.as_secs()
+                ));
+            }
+        }
     }
 
-    if since.elapsed() >= STALL_TIMEOUT {
-        let stale = buffer
-            .last_update()
-            .and_then(|t| SystemTime::now().duration_since(t).ok())
-            .is_none_or(|age| age >= STALL_TIMEOUT);
-        if stale {
-            let msg = format!(
-                "ffmpeg stalled (no new video for {} s)",
-                STALL_TIMEOUT.as_secs()
-            );
-            recorder.restart(&msg); // logged when the supervisor reports the exit
+    /// The default audio devices may have changed: restart recording if our sources differ.
+    fn check_audio_devices(&self) {
+        if self.setup.test_source || !matches!(self.recorder.state(), RecState::Recording { .. }) {
+            return; // a (re)start is pending anyway and will re-resolve
         }
+        let Some(current) = self.recorder.current_spec() else {
+            return;
+        };
+        let (desktop, mic) = resolve_audio(&self.cfg);
+        if desktop != current.desktop || mic != current.mic {
+            let new = RecordSpec {
+                desktop,
+                mic,
+                ..current.clone()
+            };
+            self.recorder.reload(&describe_audio_change(&current, &new));
+        }
+    }
+
+    // ------------------------------------------------------------------ save
+
+    fn start_save(&mut self, client: Option<UnixStream>) {
+        match self.prepare_save() {
+            Ok((job, short_note)) => {
+                let output = job.output.clone();
+                self.saving.insert(output.clone());
+                let tx = self.tx.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("save".into())
+                    .spawn(move || {
+                        let result = save::run(job);
+                        let _ = tx.send(Event::SaveDone {
+                            output,
+                            result,
+                            short_note,
+                            client,
+                        });
+                    });
+                if let Err(e) = spawned {
+                    // The job (and the client) were dropped with the closure.
+                    log::error!("could not start a save thread: {e}");
+                    self.saving.clear();
+                }
+            }
+            Err(msg) => {
+                log::warn!("cannot save: {msg}");
+                if let Some(c) = client {
+                    ipc::respond(c, &Reply::err(msg));
+                }
+            }
+        }
+    }
+
+    /// Pick and pin the segments, choose the file name. Errors are user-facing messages.
+    fn prepare_save(&mut self) -> Result<(SaveJob, Option<String>), String> {
+        match self.recorder.state() {
+            RecState::Recording { .. } => {}
+            RecState::Starting => return Err("Recording is just starting; nothing to save yet.".into()),
+            RecState::Down { reason } => {
+                return Err(format!(
+                    "Recording is not running ({reason}). Clipper keeps retrying; see the log or run `clipper doctor`."
+                ))
+            }
+            RecState::Stopped => return Err("Clipper is shutting down.".into()),
+        }
+        let spec = self
+            .recorder
+            .current_spec()
+            .ok_or("Recording is just starting; nothing to save yet.")?;
+        let completed = self.buffer.completed();
+        let want = f64::from(self.cfg.buffer_seconds);
+        let selected = buffer::select_newest(&completed, want);
+        if selected.is_empty() {
+            return Err("Nothing recorded yet (the first 2 seconds are still being written). Try again in a moment.".into());
+        }
+        let duration = buffer::total_duration(selected);
+        let short_note = (duration + 0.5 < want).then(|| {
+            format!("Only {duration:.0} s were available: recording (re)started recently.")
+        });
+
+        self.save_counter += 1;
+        let link_dir = self
+            .buffer
+            .dir
+            .join("saves")
+            .join(self.save_counter.to_string());
+        let segments = save::pin_segments(&self.buffer.dir, selected, &link_dir)
+            .map_err(|e| format!("{e:#}"))?;
+        let out_dir = self.cfg.output_dir();
+        let stem = save::clip_stem(&save::now_local());
+        let output =
+            save::unique_clip_path(&out_dir, &stem, |p| p.exists() || self.saving.contains(p));
+        Ok((
+            SaveJob {
+                ffmpeg: spec.ffmpeg.clone(),
+                link_dir,
+                segments,
+                duration,
+                has_audio: spec.has_audio(),
+                output,
+            },
+            short_note,
+        ))
+    }
+
+    fn finish_save(
+        &mut self,
+        output: &PathBuf,
+        result: Result<Saved>,
+        short_note: Option<String>,
+        client: Option<UnixStream>,
+    ) {
+        self.saving.remove(output);
+        let reply = match result {
+            Ok(saved) => {
+                let name = saved
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mut msg = format!(
+                    "Clip saved: {name} ({:.0} s, {} MB, took {:.1} s)\n{}",
+                    saved.duration,
+                    saved.bytes / 1_000_000,
+                    saved.took.as_secs_f64(),
+                    saved.path.display()
+                );
+                if let Some(note) = short_note {
+                    msg.push('\n');
+                    msg.push_str(&note);
+                }
+                log::info!("{}", msg.replace('\n', " | "));
+                self.last_clip = Some(saved.path);
+                Reply::ok(msg)
+            }
+            Err(e) => {
+                let msg = format!("Saving the clip failed: {e:#}");
+                log::error!("{msg}");
+                Reply::err(msg)
+            }
+        };
+        if let Some(c) = client {
+            ipc::respond(c, &reply);
+        }
+    }
+
+    // ------------------------------------------------------------------ status
+
+    fn status(&self) -> String {
+        let state = match self.recorder.state() {
+            RecState::Recording { since } => {
+                format!(
+                    "Clipper is recording (for {}).",
+                    human_duration(since.elapsed())
+                )
+            }
+            RecState::Starting => "Clipper is starting the recording.".into(),
+            RecState::Down { reason } => format!("Recording is DOWN: {reason}. Retrying."),
+            RecState::Stopped => "Clipper is stopping.".into(),
+        };
+        let audio = self
+            .recorder
+            .current_spec()
+            .map(|s| describe_audio(&s))
+            .unwrap_or_else(|| "?".into());
+        let completed = self.buffer.completed();
+        let ready = buffer::total_duration(buffer::select_newest(
+            &completed,
+            f64::from(self.cfg.buffer_seconds),
+        ));
+        let last = self
+            .last_clip
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none yet".into());
+        format!(
+            "{state}\n  {}\n  audio: {audio}\n  ready to save: {ready:.0} s ({} MB in RAM)\n  clips folder: {}\n  last clip: {last}\n  daemon running for {}, pid {}",
+            self.setup.description,
+            self.buffer.disk_usage() / 1_000_000,
+            self.cfg.output_dir().display(),
+            human_duration(self.started.elapsed()),
+            std::process::id()
+        )
+    }
+
+    // ------------------------------------------------------------------ shutdown
+
+    fn shutdown(self, rx: &Receiver<Event>) {
+        let Daemon {
+            recorder,
+            buffer,
+            mut saving,
+            ..
+        } = self;
+        recorder.stop();
+        // Let saves in progress finish before the pinned segments are deleted.
+        let deadline = Instant::now() + SAVE_DRAIN_TIMEOUT;
+        while !saving.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(Event::SaveDone {
+                    output,
+                    result,
+                    client,
+                    ..
+                }) => {
+                    saving.remove(&output);
+                    let reply = match result {
+                        Ok(s) => {
+                            log::info!("clip saved: {}", s.path.display());
+                            Reply::ok(format!("Clip saved: {}", s.path.display()))
+                        }
+                        Err(e) => Reply::err(format!("Saving the clip failed: {e:#}")),
+                    };
+                    if let Some(c) = client {
+                        ipc::respond(c, &reply);
+                    }
+                }
+                Ok(Event::Client(_, stream)) => {
+                    ipc::respond(stream, &Reply::err("Clipper is shutting down."))
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    log::warn!("gave up waiting for {} clip save(s)", saving.len());
+                    break;
+                }
+            }
+        }
+        buffer.remove();
     }
 }
 
@@ -332,11 +724,87 @@ fn describe_audio(spec: &RecordSpec) -> String {
     }
 }
 
+/// e.g. "microphone changed: usb-mic → headset-mic".
+fn describe_audio_change(old: &RecordSpec, new: &RecordSpec) -> String {
+    let name = |s: &Option<AudioSource>| match s {
+        Some(AudioSource::Pulse(n)) => n.clone(),
+        Some(AudioSource::Tone(f)) => format!("{f} Hz tone"),
+        None => "none".into(),
+    };
+    let mut parts = Vec::new();
+    if old.desktop != new.desktop {
+        parts.push(format!(
+            "desktop audio changed: {} → {}",
+            name(&old.desktop),
+            name(&new.desktop)
+        ));
+    }
+    if old.mic != new.mic {
+        parts.push(format!(
+            "microphone changed: {} → {}",
+            name(&old.mic),
+            name(&new.mic)
+        ));
+    }
+    parts.join("; ")
+}
+
+fn human_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=59 => format!("{s} s"),
+        60..=3599 => format!("{} min {} s", s / 60, s % 60),
+        _ => format!("{} h {} min", s / 3600, (s % 3600) / 60),
+    }
+}
+
 fn signal_name(sig: i32) -> &'static str {
     match sig {
         signal_hook::consts::SIGINT => "SIGINT",
         signal_hook::consts::SIGTERM => "SIGTERM",
         signal_hook::consts::SIGHUP => "SIGHUP",
         _ => "a signal",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_change_text() {
+        let spec = |d: Option<&str>, m: Option<&str>| RecordSpec {
+            ffmpeg: "ffmpeg".into(),
+            encoder: crate::encoder::Encoder::X264,
+            video: Config::default().video_params(),
+            source: VideoSource::Test {
+                width: 64,
+                height: 64,
+            },
+            output_size: None,
+            desktop: d.map(|n| AudioSource::Pulse(n.into())),
+            mic: m.map(|n| AudioSource::Pulse(n.into())),
+            mic_volume: 1.0,
+            buffer: Buffer::new("/tmp/x".into()),
+            list_size: 20,
+        };
+        assert_eq!(
+            describe_audio_change(
+                &spec(Some("spk"), Some("usb")),
+                &spec(Some("spk"), Some("headset"))
+            ),
+            "microphone changed: usb → headset"
+        );
+        assert_eq!(
+            describe_audio_change(&spec(Some("spk"), None), &spec(Some("hdmi"), Some("usb"))),
+            "desktop audio changed: spk → hdmi; microphone changed: none → usb"
+        );
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(human_duration(Duration::from_secs(5)), "5 s");
+        assert_eq!(human_duration(Duration::from_secs(125)), "2 min 5 s");
+        assert_eq!(human_duration(Duration::from_secs(7322)), "2 h 2 min");
     }
 }

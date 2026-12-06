@@ -66,10 +66,27 @@ measurement.
   completed segments only) is the source of truth for which segments are finished.
 - `recorder.rs`: `ffmpeg_args()` (pure, tested) plus the supervisor thread: spawn ffmpeg,
   wait, restart with backoff 1→30 s (reset after 60 s healthy), and graceful stop
-  (`q` on stdin → SIGTERM → SIGKILL).
+  (`q` on stdin → SIGTERM → SIGKILL). `make_spec` is called before every start (so audio
+  is re-resolved). `restart()` = failure (SIGKILL, backoff); `reload()` = planned
+  (SIGTERM, immediate, logged at info).
 - `daemon.rs`: startup (config, flock single-instance lock, display, encoder detect,
   audio resolve), signals, and a main loop that wakes once per segment (2 s) to prune and
   detect stalls (no finished segment for 12 s → kill, supervisor restarts).
+- `ipc.rs`: Unix socket. The client sends one line (`save`/`status`/`quit`); the reply is
+  `ok` or `error` on the first line, then a human message. The socket is bound before
+  encoder detection, so early requests get "just starting". It is chmod 0600, and a stale
+  socket is removed at startup (safe because we hold the flock).
+- `save.rs`: pin the selected segments with hard links into `<buffer>/saves/<n>/`
+  (instant, so pruning can't delete them mid-save), then `concat:` + `-c copy` +
+  `aac_adtstoasc` + `+faststart` → `.clip_….mp4.part` → rename. Clip names come from
+  localtime via libc (`tzset` is declared by hand; the libc crate lacks it), plus `_2`, `_3`
+  on collisions. Each save runs on its own thread and reports back with `SaveDone`.
+- `daemon.rs` main loop events: Signal, Client(req, stream), SaveDone, Recorder,
+  AudioChanged (debounced 0.5 s). `quit` replies only after a full shutdown. Shutdown order:
+  stop ffmpeg → wait for in-flight saves (≤15 s) → remove the buffer → remove the socket.
+- `audio.rs` `watch()`: one long-running `pactl subscribe` (event-driven). Relevant lines
+  are `'change' on server` (default device changed) and new/remove on sink/source. The
+  daemon re-resolves and calls `recorder.reload()` only if the sources really changed.
 - `paths.rs`: config file, tmpfs buffer dir, lock file, socket path. `process.rs`: `find_in_path`,
   `run_with_timeout` for one-shot probes.
 
@@ -259,12 +276,23 @@ tray = true
    their machine, and commit.
 3. Ask before adding big dependencies or changing any design decision in this file.
 
+## Testing audio-device following without disturbing playback
+
+PipeWire refuses a monitor as the default source, so use a virtual mic:
+`pactl load-module module-null-sink media.class=Audio/Source/Virtual sink_name=clipper_vmic channel_map=mono`,
+then `pactl set-default-source clipper_vmic`, restore the original, and `unload-module`.
+Unloading it while it is the default simulates unplugging a USB mic: PipeWire falls back,
+and Clipper reloads within ~1 s. Verified 2026-12-06. The PC also has a second sink (GPU
+HDMI audio), so output switching is a real use case.
+
 ## Measurements (GTX 1050 Ti PC, 1080p60, 20M, hq+bf2, 2026-12-06)
 
 - Daemon: 4.5 MB RSS, 0% CPU. ffmpeg (real x11grab + 2 pulse inputs): ~21% of one core.
   Memory: ~385 MB RSS, of which ~270 MB is NVIDIA driver pinned memory (`/dev/nvidiactl`,
   `/dev/zero`), 55 MB x11grab shm and 24 MB heap. Without B-frames it's ~270 MB.
 - tmpfs buffer: 17 completed segments (34 s) plus the one in progress, ~88 MB.
+- `clipper save` end to end (release build, 30 s / 75 MB clip to the SSD): 0.35 s.
+  The release binary is 1.35 MB.
 - Concat of 15 segments → 30.02 s MP4 (stream copy, +faststart): 0.29 s. A/V start
   offset 21 ms, keyframes every 2.000 s, and every segment decodes on its own.
 
@@ -320,5 +348,8 @@ Record answers to open questions and any design changes here, with dates.
   source names in the config never follow.
 - 2026-12-06 (user): after an ffmpeg crash/restart the buffer **starts fresh**. Pre-crash
   footage is not kept. A save right after a restart gives a shorter clip, with a notice.
+- 2026-12-06: Milestone 2 done (save + IPC + audio following). Concurrent saves are
+  allowed (unique names). A save during startup or while recording is down gives a clear
+  error. A save with < buffer_seconds available succeeds, with a "only N s" note.
 - 2026-12-06: Save sound: use the freedesktop camera-shutter if installed, else a short
   sound bundled in the binary (no extra package needed).

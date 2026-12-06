@@ -1,10 +1,11 @@
 //! Audio source discovery through `pactl` (works with PipeWire's pipewire-pulse).
 
 use anyhow::{bail, Context, Result};
-use std::process::Command;
-use std::time::Duration;
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use crate::process::run_with_timeout;
+use crate::process::{die_with_parent, run_with_timeout};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
@@ -157,6 +158,59 @@ fn named(name: &str, pi: &PulseInfo) -> Resolved {
     }
 }
 
+/// Does a `pactl subscribe` line mean the audio devices may have changed? Default-device
+/// changes show up as "Event 'change' on server", hotplug as new/remove on sink/source.
+pub fn is_device_event(line: &str) -> bool {
+    let added_or_removed = line.contains("'new'") || line.contains("'remove'");
+    line.contains(" on server")
+        || (added_or_removed && (line.contains(" on source ") || line.contains(" on sink ")))
+}
+
+/// Watch for audio device changes with one long-running `pactl subscribe` (event driven,
+/// no polling). `on_change` may be called in bursts; the caller debounces. If pactl exits
+/// (e.g. PipeWire restarted), it is restarted with backoff.
+pub fn watch(on_change: impl Fn() + Send + 'static) -> Result<()> {
+    std::thread::Builder::new()
+        .name("audio-watch".into())
+        .spawn(move || {
+            let mut backoff = Duration::from_secs(2);
+            loop {
+                let started = Instant::now();
+                let mut cmd = Command::new("pactl");
+                cmd.arg("subscribe")
+                    .env("LC_ALL", "C")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                die_with_parent(&mut cmd);
+                match cmd.spawn() {
+                    Ok(mut child) => {
+                        if let Some(out) = child.stdout.take() {
+                            for line in BufReader::new(out).lines().map_while(|l| l.ok()) {
+                                if is_device_event(&line) {
+                                    log::debug!("audio event: {line}");
+                                    on_change();
+                                }
+                            }
+                        }
+                        let _ = child.wait();
+                        log::debug!("`pactl subscribe` exited; restarting it");
+                    }
+                    Err(e) => log::debug!("cannot run `pactl subscribe`: {e}"),
+                }
+                if started.elapsed() > Duration::from_secs(60) {
+                    backoff = Duration::from_secs(2);
+                }
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+                // Devices may have changed while we weren't listening.
+                on_change();
+            }
+        })
+        .context("could not start the audio watcher thread")?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +278,17 @@ Cookie: 1234:abcd
         let mut pi = info();
         pi.default_source = Some("alsa_output.pci-0000_00_1b.0.analog-stereo.monitor".into());
         assert!(matches!(resolve_mic("auto", &pi), Resolved::Missing(_)));
+    }
+
+    #[test]
+    fn device_events() {
+        assert!(is_device_event("Event 'change' on server #4294967295"));
+        assert!(is_device_event("Event 'new' on source #793"));
+        assert!(is_device_event("Event 'remove' on sink #777"));
+        assert!(!is_device_event("Event 'change' on source #793")); // volume etc.
+        assert!(!is_device_event("Event 'new' on client #775"));
+        assert!(!is_device_event("Event 'new' on source-output #12")); // someone recording
+        assert!(!is_device_event("Event 'change' on sink-input #5"));
     }
 
     #[test]
