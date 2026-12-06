@@ -53,6 +53,14 @@ pub fn buffer_dir() -> PathBuf {
     }
 }
 
+/// Single-instance lock file (flock'd by the running daemon).
+pub fn lock_file() -> PathBuf {
+    match runtime_dir() {
+        Some(dir) => dir.join("clipper.lock"),
+        None => PathBuf::from(format!("/tmp/clipper-{}.lock", uid())),
+    }
+}
+
 /// The daemon's control socket.
 #[allow(dead_code)] // used from milestone 2 (IPC)
 pub fn socket_path() -> PathBuf {

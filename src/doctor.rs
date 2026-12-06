@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::audio::{self, Resolved};
 use crate::config::{Config, Resolution, Source as ConfigSource};
 use crate::display;
-use crate::encoder::{self, EncoderKind, EncoderPref, RenderNode, VideoParams, KEYFRAME_SECONDS};
+use crate::encoder::{self, EncoderKind, EncoderPref, RenderNode, KEYFRAME_SECONDS};
 use crate::paths;
 use crate::process::{find_in_path, last_meaningful_line, run_with_timeout};
 
@@ -530,10 +530,7 @@ fn check_encoders(
     nodes: &[RenderNode],
     (w, h): (u32, u32),
 ) {
-    let p = VideoParams {
-        fps: cfg.fps,
-        bitrate_bps: cfg.bitrate_bps(),
-    };
+    let p = cfg.video_params();
     r.section(&format!(
         "Video encoders (real 1-second test encodes at {w}x{h}, {} fps, {})",
         p.fps, cfg.bitrate

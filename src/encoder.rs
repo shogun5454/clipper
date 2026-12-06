@@ -99,6 +99,8 @@ impl fmt::Display for Encoder {
 pub struct VideoParams {
     pub fps: u32,
     pub bitrate_bps: u64,
+    /// NVENC rate-control lookahead in frames (0 = off).
+    pub nvenc_lookahead: u32,
 }
 
 impl Encoder {
@@ -137,75 +139,36 @@ impl Encoder {
     }
 
     /// Codec, rate-control and keyframe options (everything after the filter).
+    #[rustfmt::skip]
     pub fn codec_args(&self, p: VideoParams) -> Vec<String> {
         let b = p.bitrate_bps.to_string();
-        let mut args: Vec<String> = match self {
-            Encoder::Nvenc => vec![
-                "-c:v",
-                "h264_nvenc",
-                "-preset",
-                "p4",
-                "-tune",
-                "ll",
-                "-rc",
-                "cbr",
-                "-b:v",
-                &b,
-                "-maxrate",
-                &b,
-                "-bufsize",
-                &b,
-                "-profile:v",
-                "high",
-                "-forced-idr",
-                "1",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-            Encoder::Vaapi { .. } => vec![
-                "-c:v",
-                "h264_vaapi",
-                "-rc_mode",
-                "CBR",
-                "-b:v",
-                &b,
-                "-maxrate",
-                &b,
-                "-bufsize",
-                &b,
-                "-profile:v",
-                "high",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-            Encoder::X264 => {
-                let bufsize = (p.bitrate_bps * 2).to_string();
-                vec![
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-tune",
-                    "zerolatency",
-                    "-b:v",
-                    &b,
-                    "-maxrate",
-                    &b,
-                    "-bufsize",
-                    &bufsize,
-                    "-forced-idr",
-                    "1",
-                ]
-                .into_iter()
-                .map(String::from)
-                .collect()
-            }
+        let mut args = match self {
+            // `-tune hq` with 2 B-frames: better quality than `ll` at the same bitrate,
+            // since latency is irrelevant for a replay buffer. Lookahead stays off by
+            // default (nvenc_lookahead = 0): it costs GPU time that games want.
+            Encoder::Nvenc => strings(&[
+                "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "cbr",
+                "-b:v", &b, "-maxrate", &b, "-bufsize", &b, "-profile:v", "high",
+                "-bf", "2", "-rc-lookahead", &p.nvenc_lookahead.to_string(),
+                "-forced-idr", "1",
+            ]),
+            Encoder::Vaapi { .. } => strings(&[
+                "-c:v", "h264_vaapi", "-rc_mode", "CBR",
+                "-b:v", &b, "-maxrate", &b, "-bufsize", &b, "-profile:v", "high",
+            ]),
+            Encoder::X264 => strings(&[
+                "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+                "-b:v", &b, "-maxrate", &b, "-bufsize", &(p.bitrate_bps * 2).to_string(),
+                "-forced-idr", "1",
+            ]),
         };
         args.extend(keyframe_args(p.fps));
         args
     }
+}
+
+fn strings(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
 }
 
 /// A keyframe every [`KEYFRAME_SECONDS`], both as GOP length and as forced keyframes, so
@@ -374,6 +337,56 @@ pub fn select(pref: EncoderPref, probes: &[Probe]) -> Option<Encoder> {
         })
 }
 
+/// Outcome of startup encoder detection.
+#[derive(Debug, Clone)]
+pub struct Detection {
+    pub encoder: Option<Encoder>,
+    /// A specific encoder was forced in the config but didn't work, so auto order was used.
+    pub fell_back: bool,
+    pub probes: Vec<Probe>,
+}
+
+/// Find the encoder to use, probing lazily (stops at the first that works). A forced
+/// encoder that fails falls back to the auto order, so one config works on every machine.
+pub fn detect(
+    ffmpeg: &Path,
+    pref: EncoderPref,
+    nodes: &[RenderNode],
+    width: u32,
+    height: u32,
+    p: VideoParams,
+) -> Detection {
+    detect_with(pref, |kind| probe(ffmpeg, kind, nodes, width, height, p))
+}
+
+fn detect_with(pref: EncoderPref, mut prober: impl FnMut(EncoderKind) -> Probe) -> Detection {
+    let mut probes: Vec<Probe> = Vec::new();
+    let order = EncoderKind::ALL
+        .iter()
+        .filter(|k| pref != EncoderPref::Auto && k.matches(pref))
+        .chain(EncoderKind::ALL.iter());
+    for &kind in order {
+        if probes.iter().any(|p| p.kind == kind) {
+            continue;
+        }
+        let pr = prober(kind);
+        let working = pr.working.clone();
+        probes.push(pr);
+        if let Some(enc) = working {
+            return Detection {
+                fell_back: !kind.matches(pref),
+                encoder: Some(enc),
+                probes,
+            };
+        }
+    }
+    Detection {
+        encoder: None,
+        fell_back: pref != EncoderPref::Auto,
+        probes,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +394,7 @@ mod tests {
     const P: VideoParams = VideoParams {
         fps: 60,
         bitrate_bps: 20_000_000,
+        nvenc_lookahead: 0,
     };
 
     fn has_pair(args: &[String], k: &str, v: &str) -> bool {
@@ -395,6 +409,9 @@ mod tests {
         let a = e.codec_args(P);
         assert!(has_pair(&a, "-c:v", "h264_nvenc"));
         assert!(has_pair(&a, "-preset", "p4"));
+        assert!(has_pair(&a, "-tune", "hq"));
+        assert!(has_pair(&a, "-bf", "2"));
+        assert!(has_pair(&a, "-rc-lookahead", "0"));
         assert!(has_pair(&a, "-rc", "cbr"));
         assert!(has_pair(&a, "-b:v", "20000000"));
         assert!(has_pair(&a, "-forced-idr", "1"));
@@ -416,7 +433,9 @@ mod tests {
         let a = e.codec_args(VideoParams {
             fps: 30,
             bitrate_bps: 12_000_000,
+            nvenc_lookahead: 8,
         });
+        assert!(!a.contains(&"-rc-lookahead".to_string()));
         assert!(has_pair(&a, "-c:v", "h264_vaapi"));
         assert!(has_pair(&a, "-rc_mode", "CBR"));
         assert!(has_pair(&a, "-b:v", "12000000"));
@@ -504,6 +523,66 @@ mod tests {
         ];
         assert_eq!(select(EncoderPref::Auto, &cpu_only), Some(Encoder::X264));
         assert_eq!(select(EncoderPref::Auto, &[]), None);
+    }
+
+    #[test]
+    fn nvenc_lookahead_option() {
+        let a = Encoder::Nvenc.codec_args(VideoParams {
+            nvenc_lookahead: 16,
+            ..P
+        });
+        assert!(has_pair(&a, "-rc-lookahead", "16"));
+    }
+
+    #[test]
+    fn detect_is_lazy_and_falls_back() {
+        let fake = |works: &'static [EncoderKind]| {
+            move |kind: EncoderKind| Probe {
+                kind,
+                working: works.contains(&kind).then(|| match kind {
+                    EncoderKind::Nvenc => Encoder::Nvenc,
+                    EncoderKind::Vaapi => Encoder::Vaapi {
+                        device: "/dev/dri/renderD128".into(),
+                        gpu_convert: true,
+                    },
+                    EncoderKind::X264 => Encoder::X264,
+                }),
+                failures: vec![],
+            }
+        };
+        // NVIDIA box: stops after the first probe.
+        let d = detect_with(
+            EncoderPref::Auto,
+            fake(&[EncoderKind::Nvenc, EncoderKind::X264]),
+        );
+        assert_eq!(d.encoder, Some(Encoder::Nvenc));
+        assert_eq!(d.probes.len(), 1);
+        assert!(!d.fell_back);
+
+        // Config forces nvenc, but this is the AMD box: fall back to vaapi.
+        let d = detect_with(
+            EncoderPref::Nvenc,
+            fake(&[EncoderKind::Vaapi, EncoderKind::X264]),
+        );
+        assert_eq!(
+            d.encoder.as_ref().map(Encoder::kind),
+            Some(EncoderKind::Vaapi)
+        );
+        assert!(d.fell_back);
+        assert_eq!(d.probes.len(), 2); // nvenc not probed twice
+
+        // Forced x264 works: probed first, no fallback.
+        let d = detect_with(
+            EncoderPref::X264,
+            fake(&[EncoderKind::Nvenc, EncoderKind::X264]),
+        );
+        assert_eq!(d.encoder, Some(Encoder::X264));
+        assert_eq!(d.probes.len(), 1);
+        assert!(!d.fell_back);
+
+        let d = detect_with(EncoderPref::Auto, fake(&[]));
+        assert_eq!(d.encoder, None);
+        assert_eq!(d.probes.len(), 3);
     }
 
     #[test]

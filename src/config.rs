@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-use crate::encoder::EncoderPref;
+use crate::encoder::{EncoderPref, VideoParams};
 use crate::paths;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -14,6 +14,7 @@ pub struct Config {
     pub fps: u32,
     pub bitrate: String,
     pub encoder: EncoderPref,
+    pub nvenc_lookahead: u32,
     pub resolution: String,
     pub hotkey: String,
     pub output_dir: String,
@@ -32,6 +33,7 @@ impl Default for Config {
             fps: 60,
             bitrate: "20M".into(),
             encoder: EncoderPref::Auto,
+            nvenc_lookahead: 0,
             resolution: "auto".into(),
             hotkey: "Super+F10".into(),
             output_dir: "~/Videos/Clips".into(),
@@ -43,6 +45,77 @@ impl Default for Config {
             tray: true,
         }
     }
+}
+
+/// Written to the config path on first run. Must stay in sync with `Config::default()`
+/// (a unit test enforces it).
+pub const DEFAULT_TOML: &str = r#"# Clipper configuration. Lines starting with # are comments.
+# Changes take effect when Clipper is restarted (`clipper quit`, then `clipper`).
+# Run `clipper doctor` after editing to check everything.
+
+# How many seconds a saved clip covers. Clips are cut on 2-second keyframes, so a
+# 30-second buffer gives 30-32 second clips. RAM use is about bitrate x seconds.
+buffer_seconds = 30
+
+# Frames per second to record.
+fps = 60
+
+# Video bitrate (constant). "20M" = 20 Mbit/s, about 75 MB per 30 s clip and
+# ~90 MB of RAM for the buffer. Lower it (e.g. "12M") for smaller clips.
+bitrate = "20M"
+
+# Video encoder: "auto" picks the first that works: nvenc (NVIDIA), vaapi (AMD/Intel),
+# x264 (CPU, slowest). Forcing one that doesn't work on this PC falls back to auto.
+encoder = "auto"
+
+# NVIDIA only: rate-control lookahead in frames (0-32). Slightly better quality,
+# but uses GPU time that games may want. 0 = off.
+nvenc_lookahead = 0
+
+# Recording size: "auto" = the monitor's native resolution, or e.g. "1280x720" to scale
+# down (the scaling costs some CPU).
+resolution = "auto"
+
+# Global hotkey that saves a clip. Modifiers: Ctrl, Shift, Alt, Super.
+hotkey = "Super+F10"
+
+# Where clips are saved. ~ means your home folder.
+output_dir = "~/Videos/Clips"
+
+# Desktop audio: "auto" = whatever your default output is playing, "none" to disable,
+# or a PulseAudio/PipeWire source name from `pactl list short sources`.
+audio_desktop = "auto"
+
+# Microphone: "auto" = your default input, "none" to disable, or a source name.
+audio_mic = "auto"
+
+# Microphone loudness in the mix (1.0 = unchanged, 0.5 = half, 2.0 = double).
+mic_volume = 1.0
+
+# Show a desktop notification when a clip is saved or something goes wrong.
+notify = true
+
+# Play a short sound when a clip is saved.
+sound = true
+
+# Show a tray icon (needs a StatusNotifierItem tray; see `clipper doctor`).
+tray = true
+"#;
+
+/// Create the config file with commented defaults if it doesn't exist.
+/// Returns the path if it was just created.
+pub fn ensure_exists() -> Result<Option<PathBuf>> {
+    let path = paths::config_file();
+    if path.exists() {
+        return Ok(None);
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("could not create {}", dir.display()))?;
+    }
+    std::fs::write(&path, DEFAULT_TOML)
+        .with_context(|| format!("could not write {}", path.display()))?;
+    Ok(Some(path))
 }
 
 /// `resolution` setting.
@@ -105,6 +178,12 @@ impl Config {
                 self.bitrate
             );
         }
+        if self.nvenc_lookahead > 32 {
+            bail!(
+                "`nvenc_lookahead` must be between 0 and 32 frames (got {})",
+                self.nvenc_lookahead
+            );
+        }
         parse_resolution(&self.resolution)
             .with_context(|| format!("`resolution` = {:?} is not valid", self.resolution))?;
         if !(0.0..=4.0).contains(&self.mic_volume) {
@@ -131,6 +210,14 @@ impl Config {
     /// Video bitrate in bits per second (validated in `validate`).
     pub fn bitrate_bps(&self) -> u64 {
         parse_bitrate(&self.bitrate).unwrap_or(20_000_000)
+    }
+
+    pub fn video_params(&self) -> VideoParams {
+        VideoParams {
+            fps: self.fps,
+            bitrate_bps: self.bitrate_bps(),
+            nvenc_lookahead: self.nvenc_lookahead,
+        }
     }
 
     pub fn resolution(&self) -> Resolution {
@@ -200,6 +287,30 @@ pub fn parse_resolution(s: &str) -> Result<Resolution> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_file_matches_defaults() {
+        assert_eq!(Config::parse(DEFAULT_TOML).unwrap(), Config::default());
+        // Every field is documented in the default file.
+        for key in [
+            "buffer_seconds",
+            "fps",
+            "bitrate",
+            "encoder",
+            "nvenc_lookahead",
+            "resolution",
+            "hotkey",
+            "output_dir",
+            "audio_desktop",
+            "audio_mic",
+            "mic_volume",
+            "notify",
+            "sound",
+            "tray",
+        ] {
+            assert!(DEFAULT_TOML.contains(&format!("\n{key} = ")), "{key}");
+        }
+    }
 
     #[test]
     fn empty_file_gives_defaults() {
@@ -272,6 +383,7 @@ mod tests {
             ("resolution = \"big\"", "resolution"),
             ("resolution = \"1921x1080\"", "resolution"),
             ("mic_volume = 9.0", "mic_volume"),
+            ("nvenc_lookahead = 64", "nvenc_lookahead"),
             ("hotkey = \"\"", "hotkey"),
         ] {
             let err = format!("{:#}", Config::parse(text).unwrap_err());

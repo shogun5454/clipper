@@ -8,7 +8,11 @@ license = "MIT"
 [dependencies]
 # Added milestone by milestone (via `cargo add`, so versions are current).
 anyhow = "1.0.105"
+env_logger = { version = "0.11.12", default-features = false, features = ["humantime"] }
+libc = "0.2.191"
+log = "0.4.35"
 serde = { version = "1.0.229", features = ["derive"] }
+signal-hook = "0.4.6"
 toml = "1.2.3"
 x11rb = { version = "0.14.0", default-features = false, features = ["randr"] }
 

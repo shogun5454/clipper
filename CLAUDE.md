@@ -40,10 +40,16 @@ What was observed on the current PC (2026-12-06):
 
 ```sh
 cargo build && cargo test          # unit tests (no display/GPU needed)
+./target/debug/clipper run --test-source   # whole pipeline without screen/mic
+RUST_LOG=debug ./target/debug/clipper run  # prints the exact ffmpeg command
 cargo clippy --all-targets -- -D warnings
 cargo fmt
 ./target/debug/clipper doctor      # exit 0 = nothing FAILed
 ```
+
+**Gotcha:** `cargo test` and `cargo clippy` do NOT relink `target/debug/clipper`. Always
+`cargo build` before running or measuring the binary. This already caused one bogus
+measurement.
 
 ## Code layout
 
@@ -55,7 +61,16 @@ cargo fmt
 - `audio.rs`: pactl parsing and resolution of `audio_desktop`/`audio_mic`.
 - `display.rs`: x11rb + RandR. Records the primary monitor (else the first, else the root
   window), with even width/height.
-- `paths.rs`: config file, tmpfs buffer dir, socket path. `process.rs`: `find_in_path`,
+- `buffer.rs`: segment list parsing, `select_newest` (what a save takes), `prune_plan`.
+  This logic is pure and unit-tested. ffmpeg's `-segment_list` csv (rewritten atomically,
+  completed segments only) is the source of truth for which segments are finished.
+- `recorder.rs`: `ffmpeg_args()` (pure, tested) plus the supervisor thread: spawn ffmpeg,
+  wait, restart with backoff 1→30 s (reset after 60 s healthy), and graceful stop
+  (`q` on stdin → SIGTERM → SIGKILL).
+- `daemon.rs`: startup (config, flock single-instance lock, display, encoder detect,
+  audio resolve), signals, and a main loop that wakes once per segment (2 s) to prune and
+  detect stalls (no finished segment for 12 s → kill, supervisor restarts).
+- `paths.rs`: config file, tmpfs buffer dir, lock file, socket path. `process.rs`: `find_in_path`,
   `run_with_timeout` for one-shot probes.
 
 ## Void packaging facts (verified 2026-12-06; doctor's fix hints rely on these)
@@ -70,6 +85,12 @@ cargo fmt
 - doctor queries D-Bus with `dbus-send` (package `dbus`), so it needs no D-Bus crate.
 
 ## Dependency notes
+
+- `libc` (already in the tree via signal-hook): `kill(2)` to signal ffmpeg, and
+  `prctl(PR_SET_PDEATHSIG)` so ffmpeg dies even if the daemon is SIGKILLed. PDEATHSIG is
+  tied to the *thread* that spawned the child, so ffmpeg is always spawned from the
+  long-lived supervisor thread.
+- env_logger is built without default features (humantime only: no regex/colour crates).
 
 - **zbus duplication:** ksni 0.3.8 uses zbus 5 (+ tokio), but notify-rust 4.19 uses zbus 6.
   At the tray/notify milestones, pick versions that share one zbus, or send notifications
@@ -235,6 +256,15 @@ tray = true
    their machine, and commit.
 3. Ask before adding big dependencies or changing any design decision in this file.
 
+## Measurements (GTX 1050 Ti PC, 1080p60, 20M, hq+bf2, 2026-12-06)
+
+- Daemon: 4.5 MB RSS, 0% CPU. ffmpeg (real x11grab + 2 pulse inputs): ~21% of one core.
+  Memory: ~385 MB RSS, of which ~270 MB is NVIDIA driver pinned memory (`/dev/nvidiactl`,
+  `/dev/zero`), 55 MB x11grab shm and 24 MB heap. Without B-frames it's ~270 MB.
+- tmpfs buffer: 17 completed segments (34 s) plus the one in progress, ~88 MB.
+- Concat of 15 segments → 30.02 s MP4 (stream copy, +faststart): 0.29 s. A/V start
+  offset 21 ms, keyframes every 2.000 s, and every segment decodes on its own.
+
 ## Out of scope for v0.1 (future ideas)
 
 - Wayland / PipeWire screencast portal capture
@@ -260,5 +290,21 @@ Record answers to open questions and any design changes here, with dates.
 - 2026-12-06: No `clap`. The CLI is parsed by hand (only run/save/status/quit/doctor and
   `--test-source`).
 - 2026-12-06: Milestone 0 (`doctor`) done; all checks pass on the GTX 1050 Ti PC.
+- 2026-12-06: NVENC uses `-tune hq -bf 2 -rc-lookahead 0` (lookahead set by the
+  `nvenc_lookahead` config, 0..32). A/B at 20M CBR 1080p60 on the GTX 1050 Ti:
+  `hq` with 0 B-frames is bit-identical to `ll`. ALL the gain comes from B-frames: on
+  structured motion, 1 B-frame = +1.7 dB PSNR and 2 = +2.05 dB (SSIM 0.9917 → 0.9950); on
+  grain/noise it's neutral (−0.15 dB). Cost per B-frame: ~57 MB more pinned host RAM in
+  ffmpeg, and NVENC engine load +3..9 points. SM (shader) load and clocks are unchanged, so
+  games aren't affected. Keyframes stay exactly 2.000 s apart.
+- 2026-12-06: x11grab `-thread_queue_size 4` (64 let x11grab's SysV shared-memory frame pool
+  grow to ~200 MB). Video uses `-filter:v` and audio its own `-filter_complex`.
+- 2026-12-06: The buffer is cleared at every ffmpeg (re)start, so segments never mix runs
+  (no timestamp jumps or encoder changes inside a clip). A crash loses at most the buffer.
+- 2026-12-06: A forced `encoder` that doesn't work falls back to auto with a warning
+  (needed for one config on two PCs).
+- 2026-12-06: The default config file is written on first `run` (milestone 6 work pulled
+  forward because doctor already promised it). A test keeps it in sync with
+  `Config::default()`.
 - 2026-12-06: Save sound: use the freedesktop camera-shutter if installed, else a short
   sound bundled in the binary (no extra package needed).

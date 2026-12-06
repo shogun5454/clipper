@@ -1,0 +1,645 @@
+//! The ffmpeg recording process: command-line construction and a supervisor thread that
+//! restarts ffmpeg with backoff if it dies (the watchdog).
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::buffer::Buffer;
+use crate::encoder::{Encoder, VideoParams, KEYFRAME_SECONDS};
+
+pub const AUDIO_BITRATE: &str = "160k";
+const AUDIO_RATE: &str = "48000";
+/// How many stderr lines of a dead ffmpeg to keep for the error report.
+const STDERR_TAIL: usize = 15;
+const BACKOFF_START: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// A run at least this long resets the backoff.
+const HEALTHY_RUN: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VideoSource {
+    /// x11grab of `input` (e.g. ":0.0+0,0") at the given size.
+    X11 {
+        input: String,
+        width: u32,
+        height: u32,
+    },
+    /// lavfi `testsrc2` (no display/GPU capture needed).
+    Test { width: u32, height: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioSource {
+    /// A PulseAudio/PipeWire source name.
+    Pulse(String),
+    /// lavfi `sine` at this frequency (test mode).
+    Tone(u32),
+}
+
+/// Everything needed to build the ffmpeg command line.
+#[derive(Debug, Clone)]
+pub struct RecordSpec {
+    pub ffmpeg: PathBuf,
+    pub encoder: Encoder,
+    pub video: VideoParams,
+    pub source: VideoSource,
+    /// Scale to this size if it differs from the capture size.
+    pub output_size: Option<(u32, u32)>,
+    pub desktop: Option<AudioSource>,
+    pub mic: Option<AudioSource>,
+    pub mic_volume: f64,
+    pub buffer: Buffer,
+    /// How many completed segments ffmpeg keeps in its list file.
+    pub list_size: u32,
+}
+
+impl RecordSpec {
+    pub fn capture_size(&self) -> (u32, u32) {
+        match &self.source {
+            VideoSource::X11 { width, height, .. } | VideoSource::Test { width, height } => {
+                (*width, *height)
+            }
+        }
+    }
+
+    pub fn has_audio(&self) -> bool {
+        self.desktop.is_some() || self.mic.is_some()
+    }
+}
+
+/// Build ffmpeg's arguments (without the program name).
+pub fn ffmpeg_args(spec: &RecordSpec) -> Vec<String> {
+    // stdin stays open (no -nostdin): we send `q` on it for a clean stop.
+    let mut args = strs(&["-hide_banner", "-loglevel", "warning", "-nostats", "-y"]);
+    args.extend(spec.encoder.global_args());
+
+    // Input 0: video.
+    let fps = spec.video.fps.to_string();
+    args.extend(video_input_args(&spec.source, &fps));
+
+    // Inputs 1..: audio.
+    for src in [&spec.desktop, &spec.mic].into_iter().flatten() {
+        args.extend(audio_input_args(src));
+    }
+
+    // Video and audio get *separate* filter graphs: ffmpeg only starts a graph once every
+    // input in it has produced a frame, so a shared graph would hold ~0.4 s of raw 1080p
+    // video (~200 MB of x11grab shared memory) while PulseAudio connects.
+    let mut video_chain = String::new();
+    if let Some((w, h)) = spec.output_size {
+        if (w, h) != spec.capture_size() {
+            video_chain.push_str(&format!("scale={w}:{h}:flags=bicubic,"));
+        }
+    }
+    video_chain.push_str(&spec.encoder.video_filter());
+    args.extend(strs(&["-map", "0:v", "-filter:v", &video_chain]));
+    if let Some(audio) = audio_graph(spec) {
+        args.extend(strs(&["-filter_complex", &audio, "-map", "[a]"]));
+    }
+
+    // Encoders.
+    args.extend(spec.encoder.codec_args(spec.video));
+    if spec.has_audio() {
+        args.extend(strs(&[
+            "-c:a",
+            "aac",
+            "-b:a",
+            AUDIO_BITRATE,
+            "-ar",
+            AUDIO_RATE,
+            "-ac",
+            "2",
+        ]));
+    }
+
+    // Segment muxer: cut at every forced keyframe into MPEG-TS files, and keep a csv list
+    // of finished segments that the daemon reads.
+    let delta = format!("{:.4}", 0.5 / f64::from(spec.video.fps.max(1)));
+    args.extend(strs(&[
+        "-max_muxing_queue_size",
+        "1024",
+        "-f",
+        "segment",
+        "-segment_time",
+        &KEYFRAME_SECONDS.to_string(),
+        "-segment_time_delta",
+        &delta,
+        "-segment_format",
+        "mpegts",
+        "-segment_list",
+        &spec.buffer.list_path().display().to_string(),
+        "-segment_list_type",
+        "csv",
+        "-segment_list_size",
+        &spec.list_size.to_string(),
+        "-reset_timestamps",
+        "0",
+        &spec.buffer.segment_pattern().display().to_string(),
+    ]));
+    args
+}
+
+#[rustfmt::skip]
+fn video_input_args(source: &VideoSource, fps: &str) -> Vec<String> {
+    match source {
+        VideoSource::X11 { input, width, height } => {
+            let size = format!("{width}x{height}");
+            // A small queue bounds x11grab's shared-memory frame pool (8 MB per 1080p
+            // frame); a queue of 64 let it grow past 100 MB.
+            strs(&[
+                "-thread_queue_size", "4", "-f", "x11grab", "-framerate", fps,
+                "-video_size", &size, "-draw_mouse", "1", "-i", input,
+            ])
+        }
+        VideoSource::Test { width, height } => {
+            let src = format!("testsrc2=size={width}x{height}:rate={fps}");
+            strs(&["-re", "-f", "lavfi", "-i", &src])
+        }
+    }
+}
+
+#[rustfmt::skip]
+fn audio_input_args(src: &AudioSource) -> Vec<String> {
+    match src {
+        AudioSource::Pulse(name) => {
+            strs(&["-thread_queue_size", "1024", "-f", "pulse", "-i", name])
+        }
+        AudioSource::Tone(freq) => {
+            let s = format!("sine=frequency={freq}:sample_rate={AUDIO_RATE}");
+            strs(&["-re", "-f", "lavfi", "-i", &s])
+        }
+    }
+}
+
+/// Audio part of the filter graph, producing `[a]`: everything is resampled to 48 kHz
+/// stereo float; with two sources they are summed by `amix` *without* normalisation
+/// (amix's default would halve each input).
+fn audio_graph(spec: &RecordSpec) -> Option<String> {
+    // `async=1` pads/trims to keep live audio locked to its timestamps (clock drift, xruns).
+    let fmt = format!("aresample=async=1,aformat=sample_fmts=fltp:sample_rates={AUDIO_RATE}:channel_layouts=stereo");
+    let vol = format!("volume={}", spec.mic_volume);
+    match (&spec.desktop, &spec.mic) {
+        (None, None) => None,
+        (Some(_), None) => Some(format!("[1:a]{fmt}[a]")),
+        (None, Some(_)) => Some(format!("[1:a]{fmt},{vol}[a]")),
+        (Some(_), Some(_)) => Some(format!(
+            "[1:a]{fmt}[desk];[2:a]{fmt},{vol}[mic];\
+             [desk][mic]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[a]"
+        )),
+    }
+}
+
+fn strs(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+// ------------------------------------------------------------------------- supervisor
+
+/// Notifications from the supervisor to the daemon.
+#[derive(Debug, Clone)]
+pub enum RecEvent {
+    Started {
+        pid: u32,
+    },
+    /// ffmpeg exited without being asked to.
+    Died {
+        reason: String,
+        stderr_tail: Vec<String>,
+        retry_in: Duration,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecState {
+    Starting,
+    Recording { since: Instant },
+    Down { reason: String },
+    Stopped,
+}
+
+struct Shared {
+    state: RecState,
+    pid: Option<u32>,
+    stdin: Option<ChildStdin>,
+    stopping: bool,
+    /// Why we are killing ffmpeg ourselves (e.g. stall), reported instead of the exit code.
+    kill_reason: Option<String>,
+}
+
+pub struct Recorder {
+    shared: Arc<Mutex<Shared>>,
+    wake: Sender<()>,
+    done: Receiver<()>,
+    thread: Option<JoinHandle<()>>,
+}
+
+fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
+    // A panic while holding the lock can't leave Shared inconsistent in a harmful way.
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Recorder {
+    /// Spawn the supervisor thread, which starts ffmpeg and keeps it running.
+    pub fn start(spec: RecordSpec, on_event: impl Fn(RecEvent) + Send + 'static) -> Recorder {
+        let shared = Arc::new(Mutex::new(Shared {
+            state: RecState::Starting,
+            pid: None,
+            stdin: None,
+            stopping: false,
+            kill_reason: None,
+        }));
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let sh = Arc::clone(&shared);
+        // The supervisor thread is also the parent of every ffmpeg it spawns; it lives for
+        // the daemon's lifetime, which matters for PR_SET_PDEATHSIG (tied to the thread).
+        let thread = thread::Builder::new()
+            .name("recorder".into())
+            .spawn(move || {
+                supervise(&spec, &sh, &wake_rx, &on_event);
+                lock(&sh).state = RecState::Stopped;
+                let _ = done_tx.send(());
+            })
+            .ok();
+        if thread.is_none() {
+            lock(&shared).state = RecState::Down {
+                reason: "could not start the recorder thread".into(),
+            };
+        }
+        Recorder {
+            shared,
+            wake: wake_tx,
+            done: done_rx,
+            thread,
+        }
+    }
+
+    pub fn state(&self) -> RecState {
+        lock(&self.shared).state.clone()
+    }
+
+    /// Kill the current ffmpeg (e.g. it stalled); the supervisor restarts it.
+    pub fn restart(&self, reason: &str) {
+        let mut sh = lock(&self.shared);
+        if let Some(pid) = sh.pid {
+            sh.kill_reason = Some(reason.to_string());
+            signal(pid, libc::SIGKILL);
+        }
+    }
+
+    /// Stop gracefully: `q` on stdin, then SIGTERM, then SIGKILL.
+    pub fn stop(mut self) {
+        {
+            let mut sh = lock(&self.shared);
+            sh.stopping = true;
+            if let Some(mut stdin) = sh.stdin.take() {
+                let _ = stdin.write_all(b"q\n");
+            }
+        }
+        let _ = self.wake.send(()); // interrupt a backoff wait
+        let finished = |d: Duration| self.done.recv_timeout(d).is_ok();
+        if !finished(Duration::from_secs(4)) {
+            log::warn!("ffmpeg did not stop after `q`; sending SIGTERM");
+            if let Some(pid) = lock(&self.shared).pid {
+                signal(pid, libc::SIGTERM);
+            }
+            if !finished(Duration::from_secs(2)) {
+                log::warn!("ffmpeg did not stop after SIGTERM; killing it");
+                if let Some(pid) = lock(&self.shared).pid {
+                    signal(pid, libc::SIGKILL);
+                }
+                let _ = finished(Duration::from_secs(2));
+            }
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn signal(pid: u32, sig: libc::c_int) {
+    if let Ok(pid) = libc::pid_t::try_from(pid) {
+        // SAFETY: kill(2) has no memory-safety preconditions.
+        unsafe {
+            libc::kill(pid, sig);
+        }
+    }
+}
+
+fn supervise(
+    spec: &RecordSpec,
+    shared: &Mutex<Shared>,
+    wake: &Receiver<()>,
+    on_event: &dyn Fn(RecEvent),
+) {
+    let mut backoff = BACKOFF_START;
+    let args = ffmpeg_args(spec);
+    log::debug!("ffmpeg {}", shell_words(&args));
+    loop {
+        if lock(shared).stopping {
+            return;
+        }
+        // Each run starts with an empty buffer, so segments never mix runs.
+        spec.buffer.clear();
+        lock(shared).state = RecState::Starting;
+        let started = Instant::now();
+
+        let (reason, tail) = match spawn_ffmpeg(&spec.ffmpeg, &args) {
+            Err(e) => (format!("could not start ffmpeg: {e}"), Vec::new()),
+            Ok(mut child) => {
+                let pid = child.id();
+                let tail = Arc::new(Mutex::new(VecDeque::new()));
+                let reader = child.stderr.take().map(|err| {
+                    let tail = Arc::clone(&tail);
+                    thread::spawn(move || read_stderr(err, &tail))
+                });
+                {
+                    let mut sh = lock(shared);
+                    sh.pid = Some(pid);
+                    sh.stdin = child.stdin.take();
+                    sh.kill_reason = None;
+                    sh.state = RecState::Recording { since: started };
+                    // Raced with stop(): ask this fresh ffmpeg to quit too.
+                    if sh.stopping {
+                        if let Some(mut stdin) = sh.stdin.take() {
+                            let _ = stdin.write_all(b"q\n");
+                        }
+                    }
+                }
+                on_event(RecEvent::Started { pid });
+                let status = child.wait();
+                let kill_reason = {
+                    let mut sh = lock(shared);
+                    sh.pid = None;
+                    sh.stdin = None;
+                    sh.kill_reason.take()
+                };
+                if let Some(r) = reader {
+                    let _ = r.join();
+                }
+                let tail: Vec<String> = lock_tail(&tail).iter().cloned().collect();
+                let reason = kill_reason.unwrap_or_else(|| match status {
+                    Ok(s) => format!("ffmpeg exited unexpectedly ({s})"),
+                    Err(e) => format!("lost track of ffmpeg: {e}"),
+                });
+                (reason, tail)
+            }
+        };
+
+        if lock(shared).stopping {
+            return;
+        }
+        if started.elapsed() >= HEALTHY_RUN {
+            backoff = BACKOFF_START;
+        }
+        lock(shared).state = RecState::Down {
+            reason: reason.clone(),
+        };
+        on_event(RecEvent::Died {
+            reason,
+            stderr_tail: tail,
+            retry_in: backoff,
+        });
+        match wake.recv_timeout(backoff) {
+            Err(RecvTimeoutError::Timeout) => {}
+            // Woken by stop() (or the Recorder was dropped).
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+        }
+        backoff = (backoff * 2).min(BACKOFF_MAX);
+    }
+}
+
+fn spawn_ffmpeg(ffmpeg: &PathBuf, args: &[String]) -> std::io::Result<Child> {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    // SAFETY: prctl is async-signal-safe; nothing else runs between fork and exec.
+    // If the daemon dies (even SIGKILL), the kernel sends ffmpeg SIGTERM, so it never
+    // keeps filling the tmpfs on its own.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+    cmd.spawn()
+}
+
+fn lock_tail(t: &Mutex<VecDeque<String>>) -> MutexGuard<'_, VecDeque<String>> {
+    t.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn read_stderr(err: impl std::io::Read, tail: &Mutex<VecDeque<String>>) {
+    for line in BufReader::new(err).lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim_end().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        log::debug!("ffmpeg: {line}");
+        let mut t = lock_tail(tail);
+        if t.len() == STDERR_TAIL {
+            t.pop_front();
+        }
+        t.push_back(line);
+    }
+}
+
+/// Quote args for logging so the command can be copy-pasted into a shell.
+pub fn shell_words(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./:=+,%".contains(c))
+            {
+                a.clone()
+            } else {
+                format!("'{}'", a.replace('\'', r"'\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(encoder: Encoder) -> RecordSpec {
+        RecordSpec {
+            ffmpeg: "ffmpeg".into(),
+            encoder,
+            video: VideoParams {
+                fps: 60,
+                bitrate_bps: 20_000_000,
+                nvenc_lookahead: 0,
+            },
+            source: VideoSource::X11 {
+                input: ":0.0+0,0".into(),
+                width: 1920,
+                height: 1080,
+            },
+            output_size: None,
+            desktop: Some(AudioSource::Pulse("sink.monitor".into())),
+            mic: Some(AudioSource::Pulse("mic".into())),
+            mic_volume: 1.5,
+            buffer: Buffer::new("/run/user/1000/clipper".into()),
+            list_size: 25,
+        }
+    }
+
+    fn pos(a: &[String], s: &str) -> usize {
+        a.iter()
+            .position(|x| x == s)
+            .unwrap_or_else(|| panic!("{s} missing"))
+    }
+
+    fn after<'a>(a: &'a [String], key: &str) -> &'a str {
+        &a[pos(a, key) + 1]
+    }
+
+    #[test]
+    fn x11_nvenc_full_command() {
+        let a = ffmpeg_args(&spec(Encoder::Nvenc));
+        assert!(!a.contains(&"-nostdin".to_string()));
+        // Inputs in order: x11grab, desktop, mic.
+        let inputs: Vec<&String> = a
+            .windows(2)
+            .filter(|w| w[0] == "-i")
+            .map(|w| &w[1])
+            .collect();
+        assert_eq!(inputs, [":0.0+0,0", "sink.monitor", "mic"]);
+        assert_eq!(after(&a, "-video_size"), "1920x1080");
+        assert_eq!(after(&a, "-framerate"), "60");
+        assert_eq!(after(&a, "-draw_mouse"), "1");
+        assert_eq!(after(&a, "-filter:v"), "format=bgr0");
+        assert_eq!(after(&a, "-map"), "0:v");
+        assert_eq!(after(&a, "-thread_queue_size"), "4"); // x11grab's
+        let graph = after(&a, "-filter_complex");
+        assert!(!graph.contains("0:v"), "audio-only graph: {graph}");
+        assert!(graph.ends_with("[a]"), "{graph}");
+        assert!(graph.contains("amix=inputs=2"), "{graph}");
+        assert!(graph.contains("normalize=0"), "{graph}");
+        assert!(graph.contains("[2:a]aresample=async=1"), "{graph}");
+        assert!(graph.contains("volume=1.5[mic]"), "{graph}");
+        assert_eq!(after(&a, "-c:v"), "h264_nvenc");
+        assert_eq!(after(&a, "-c:a"), "aac");
+        assert_eq!(after(&a, "-b:a"), "160k");
+        assert_eq!(after(&a, "-f"), "x11grab");
+        assert_eq!(after(&a, "-segment_time"), "2");
+        assert_eq!(after(&a, "-segment_format"), "mpegts");
+        assert_eq!(after(&a, "-segment_list_type"), "csv");
+        assert_eq!(after(&a, "-segment_list_size"), "25");
+        assert_eq!(
+            after(&a, "-segment_list"),
+            "/run/user/1000/clipper/segments.csv"
+        );
+        assert_eq!(a.last().unwrap(), "/run/user/1000/clipper/seg_%08d.ts");
+        // Codec options come after the inputs and before the muxer.
+        assert!(pos(&a, "-c:v") > pos(&a, "-filter_complex"));
+        assert!(pos(&a, "-c:v") < pos(&a, "segment"));
+    }
+
+    #[test]
+    fn vaapi_device_before_inputs() {
+        let a = ffmpeg_args(&spec(Encoder::Vaapi {
+            device: "/dev/dri/renderD128".into(),
+            gpu_convert: true,
+        }));
+        assert!(pos(&a, "-vaapi_device") < pos(&a, "-i"));
+        assert_eq!(
+            after(&a, "-filter:v"),
+            "format=bgr0,hwupload,scale_vaapi=format=nv12"
+        );
+    }
+
+    #[test]
+    fn x264_and_scaling() {
+        let mut s = spec(Encoder::X264);
+        s.output_size = Some((1280, 720));
+        let a = ffmpeg_args(&s);
+        assert_eq!(
+            after(&a, "-filter:v"),
+            "scale=1280:720:flags=bicubic,format=yuv420p"
+        );
+        assert_eq!(after(&a, "-c:v"), "libx264");
+
+        // Same size as capture: no scaler.
+        s.output_size = Some((1920, 1080));
+        assert_eq!(after(&ffmpeg_args(&s), "-filter:v"), "format=yuv420p");
+    }
+
+    #[test]
+    fn audio_variants() {
+        let mut s = spec(Encoder::Nvenc);
+        s.mic = None;
+        let a = ffmpeg_args(&s);
+        let g = after(&a, "-filter_complex");
+        assert!(g.ends_with("[1:a]aresample=async=1,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a]"), "{g}");
+        assert!(!g.contains("amix"));
+
+        s.desktop = None;
+        s.mic = Some(AudioSource::Pulse("mic".into()));
+        let g = after(&ffmpeg_args(&s), "-filter_complex").to_string();
+        assert!(g.ends_with(",volume=1.5[a]"), "{g}");
+
+        s.mic = None;
+        let a = ffmpeg_args(&s);
+        assert!(!a.contains(&"[a]".to_string()));
+        assert!(!a.contains(&"-c:a".to_string()));
+        assert!(!a.contains(&"-filter_complex".to_string()));
+        assert_eq!(after(&a, "-filter:v"), "format=bgr0");
+    }
+
+    #[test]
+    fn test_source_uses_lavfi_in_realtime() {
+        let mut s = spec(Encoder::X264);
+        s.source = VideoSource::Test {
+            width: 1280,
+            height: 720,
+        };
+        s.desktop = Some(AudioSource::Tone(440));
+        s.mic = Some(AudioSource::Tone(660));
+        let a = ffmpeg_args(&s);
+        let inputs: Vec<&String> = a
+            .windows(2)
+            .filter(|w| w[0] == "-i")
+            .map(|w| &w[1])
+            .collect();
+        assert_eq!(
+            inputs,
+            [
+                "testsrc2=size=1280x720:rate=60",
+                "sine=frequency=440:sample_rate=48000",
+                "sine=frequency=660:sample_rate=48000"
+            ]
+        );
+        assert_eq!(a.iter().filter(|x| *x == "-re").count(), 3);
+        assert!(!a.contains(&"x11grab".to_string()));
+        assert!(!a.contains(&"pulse".to_string()));
+    }
+
+    #[test]
+    fn shell_quoting() {
+        let a = strs(&[
+            "-i",
+            ":0.0+0,0",
+            "-filter_complex",
+            "[0:v]format=bgr0[v]",
+            "it's",
+        ]);
+        assert_eq!(
+            shell_words(&a),
+            r"-i :0.0+0,0 -filter_complex '[0:v]format=bgr0[v]' 'it'\''s'"
+        );
+    }
+}

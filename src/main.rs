@@ -1,12 +1,15 @@
 //! Clipper: instant-replay clipping for X11.
 
 mod audio;
+mod buffer;
 mod config;
+mod daemon;
 mod display;
 mod doctor;
 mod encoder;
 mod paths;
 mod process;
+mod recorder;
 
 use std::process::ExitCode;
 
@@ -63,7 +66,15 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
     Ok(cmd)
 }
 
+fn init_logging() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .format_target(false)
+        .format_timestamp_secs()
+        .init();
+}
+
 fn main() -> ExitCode {
+    init_logging();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = match parse_args(&args) {
         Ok(c) => c,
@@ -82,9 +93,16 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Cmd::Doctor => ExitCode::from(u8::try_from(doctor::run()).unwrap_or(1)),
-        Cmd::Run { .. } | Cmd::Save | Cmd::Status | Cmd::Quit => {
+        Cmd::Run { test_source } => match daemon::run(test_source) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                log::error!("{e:#}");
+                ExitCode::FAILURE
+            }
+        },
+        Cmd::Save | Cmd::Status | Cmd::Quit => {
             eprintln!(
-                "clipper: this command is not implemented yet (only `clipper doctor` is, so far)"
+                "clipper: this command is not implemented yet (coming with IPC, milestone 2)"
             );
             ExitCode::from(2)
         }
