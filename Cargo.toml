@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 description = "Lightweight instant-replay clipping daemon for X11 on Void Linux"
 license = "MIT"
+repository = "https://github.com/shogun5454/clipper"
+readme = "README.md"
+rust-version = "1.89"
 
 [dependencies]
 # Added milestone by milestone (via `cargo add`, so versions are current).

@@ -453,5 +453,17 @@ Record answers to open questions and any design changes here, with dates.
   Verified live: output_dir/hotkey/tray apply without a restart, fps restarts at
   30 fps, a two-step editor write is applied once, and a typo keeps the old settings.
   The user's unmodified default config was refreshed to the new header text.
+- 2026-12-06 (user): install to **`~/.local/bin/clipper`** (on PATH, so the autostart
+  `Exec=clipper` survives rebuilds). README: `cargo build --release && install -Dm755
+  target/release/clipper ~/.local/bin/clipper`. Installed there on 2026-12-06.
+- 2026-12-06 (user): **MIT** license (LICENSE, copyright shogun5454). The repository will
+  be **github.com/shogun5454/clipper** (Cargo.toml `repository`; README clone URL). No
+  remote has been configured or pushed by Claude.
+- 2026-12-06: Milestone 7 done: README.md. It deviates from the spec's package list:
+  `libnotify` isn't needed (notifications go over D-Bus directly). It lists `ffmpeg6`,
+  `pulseaudio-utils` (pactl) and `xdg-utils`. Void's `rust` 1.99 is new enough
+  (`rust-version = "1.89"` for `File::try_lock`; clippy's MSRV lint passes). The binary
+  links only libc/libgcc/libm. `/dev/dri/renderD128` is 0666 here; the README mentions
+  the `video` group as a fallback.
 - 2026-12-06: Save sound: use the freedesktop camera-shutter if installed, else a short
   sound bundled in the binary (no extra package needed).
