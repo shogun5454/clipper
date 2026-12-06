@@ -25,6 +25,7 @@ use crate::paths;
 use crate::process::find_in_path;
 use crate::recorder::{AudioSource, RecEvent, RecState, RecordSpec, Recorder, VideoSource};
 use crate::save::{self, SaveJob, Saved};
+use crate::tray::{self, TrayHandle};
 
 /// If ffmpeg finishes no segment for this long, it is considered stuck and restarted.
 const STALL_TIMEOUT: Duration = Duration::from_secs(12);
@@ -55,6 +56,7 @@ enum Event {
     AudioChanged,
     Hotkey,
     HotkeyStopped(hotkey::Stopped),
+    Tray(tray::Action),
 }
 
 /// Holds an exclusive flock on the lock file for the daemon's lifetime. The kernel drops
@@ -219,6 +221,26 @@ pub fn run(test_source: bool) -> Result<()> {
         )
     };
 
+    let tray = if cfg.tray {
+        let tx = tx.clone();
+        let view = tray::View {
+            recording: false,
+            status: "Starting…".into(),
+            hotkey: None,
+        };
+        match tray::start(view, move |a| {
+            let _ = tx.send(Event::Tray(a));
+        }) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                log::warn!("{e:#}; continuing without a tray icon");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut daemon = Daemon {
         cfg,
         setup,
@@ -237,7 +259,9 @@ pub fn run(test_source: bool) -> Result<()> {
         notifier: notifier.clone(),
         announced_start: false,
         down_notified: false,
+        tray,
     };
+    daemon.refresh_tray();
     let quit_client = daemon.event_loop(&rx);
     daemon.shutdown(&rx);
     if let Err(e) = std::fs::remove_file(&socket) {
@@ -429,6 +453,7 @@ struct Daemon {
     announced_start: bool,
     /// A "recording stopped" notification is up; the next start sends "resumed".
     down_notified: bool,
+    tray: Option<TrayHandle>,
 }
 
 impl Daemon {
@@ -471,6 +496,12 @@ impl Daemon {
                     self.audio_check_at = Some(Instant::now() + AUDIO_DEBOUNCE);
                 }
                 Ok(Event::Hotkey) => self.on_hotkey(),
+                Ok(Event::Tray(action)) => {
+                    if self.on_tray(action) {
+                        log::info!("quit from the tray, shutting down");
+                        return None;
+                    }
+                }
                 Ok(Event::HotkeyStopped(hotkey::Stopped::DisplayLost(why)))
                     if !self.setup.test_source =>
                 {
@@ -487,6 +518,7 @@ impl Daemon {
                         format!("{why}. Restart Clipper, or bind `clipper save` to a key in your desktop's keyboard settings."),
                     );
                     self.hotkey_status = format!("not active ({why})");
+                    self.refresh_tray();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return None,
@@ -499,6 +531,7 @@ impl Daemon {
             if now >= next_housekeeping {
                 next_housekeeping = now + tick;
                 self.housekeeping();
+                self.refresh_tray();
             }
         }
     }
@@ -518,6 +551,127 @@ impl Daemon {
         self.start_save(None);
     }
 
+    /// Handle a tray menu click. Returns true for Quit.
+    fn on_tray(&mut self, action: tray::Action) -> bool {
+        match action {
+            tray::Action::Save => {
+                log::info!("save requested from the tray");
+                self.start_save(None);
+            }
+            tray::Action::OpenFolder => {
+                let dir = self.cfg.output_dir();
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    self.notifier.send(
+                        Level::Error,
+                        "Can't open the clips folder",
+                        format!("could not create {}: {e}", dir.display()),
+                    );
+                } else {
+                    self.open_with_desktop(&dir);
+                }
+            }
+            tray::Action::EditConfig => {
+                let path = paths::config_file();
+                if let Err(e) = config::ensure_exists() {
+                    log::warn!("{e:#}");
+                }
+                self.open_with_desktop(&path);
+                self.notifier.send_once(
+                    "config-restart",
+                    Level::Info,
+                    "Editing the Clipper config",
+                    "Changes take effect the next time Clipper starts (Quit, then run `clipper`).",
+                );
+            }
+            tray::Action::Quit => return true,
+        }
+        false
+    }
+
+    /// `xdg-open <path>` in the background; problems become notifications.
+    fn open_with_desktop(&self, path: &std::path::Path) {
+        let Some(xdg_open) = find_in_path("xdg-open") else {
+            self.notifier.send(
+                Level::Warning,
+                "Can't open files: xdg-open is missing",
+                format!(
+                    "Install it with: sudo xbps-install -S xdg-utils\nThe file is {}",
+                    path.display()
+                ),
+            );
+            return;
+        };
+        let spawned = std::process::Command::new(xdg_open)
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        match spawned {
+            Ok(mut child) => {
+                let notifier = self.notifier.clone();
+                let path = path.to_path_buf();
+                // xdg-open returns once the app is launched; reap it and report failures.
+                std::thread::spawn(move || match child.wait() {
+                    Ok(st) if !st.success() => notifier.send(
+                        Level::Warning,
+                        "Couldn't open a file",
+                        format!(
+                            "xdg-open {} failed ({st}). Is there a default application for it?",
+                            path.display()
+                        ),
+                    ),
+                    _ => {}
+                });
+            }
+            Err(e) => self.notifier.send(
+                Level::Warning,
+                "Couldn't open a file",
+                format!("could not run xdg-open: {e}"),
+            ),
+        }
+    }
+
+    /// Push the current state to the tray icon (cheap if nothing changed).
+    fn refresh_tray(&mut self) {
+        if self.tray.is_none() {
+            return;
+        }
+        let want = f64::from(self.cfg.buffer_seconds);
+        let (recording, status) = match self.recorder.state() {
+            RecState::Recording { .. } => {
+                let ready =
+                    buffer::total_duration(buffer::select_newest(&self.buffer.completed(), want));
+                let status = if ready < 1.0 {
+                    "Recording · first seconds coming in".to_string()
+                } else if ready + 0.5 >= want {
+                    format!(
+                        "Recording · last {} s ready to save",
+                        self.cfg.buffer_seconds
+                    )
+                } else {
+                    format!("Recording · {ready:.0} s ready so far")
+                };
+                (ready > 0.0, status)
+            }
+            RecState::Starting => (false, "Starting…".to_string()),
+            RecState::Down { reason } => (
+                false,
+                format!("Recording is down ({}); retrying", shorten(&reason, 60)),
+            ),
+            RecState::Stopped => (false, "Stopping…".to_string()),
+        };
+        let hotkey =
+            (!self.hotkey_status.starts_with("not active")).then(|| self.hotkey_status.clone());
+        if let Some(t) = &mut self.tray {
+            t.set(tray::View {
+                recording,
+                status,
+                hotkey,
+            });
+        }
+    }
+
     /// "Press Super+F10 to save the last 30 s." (or how to save without a hotkey).
     fn how_to_save(&self) -> String {
         let secs = self.cfg.buffer_seconds;
@@ -529,6 +683,11 @@ impl Daemon {
     }
 
     fn on_recorder_event(&mut self, e: RecEvent) {
+        self.handle_recorder_event(e);
+        self.refresh_tray();
+    }
+
+    fn handle_recorder_event(&mut self, e: RecEvent) {
         match e {
             RecEvent::Started { pid } => {
                 let audio = self
@@ -828,6 +987,7 @@ impl Daemon {
             buffer,
             mut saving,
             notifier,
+            tray,
             ..
         } = self;
         recorder.stop();
@@ -869,6 +1029,10 @@ impl Daemon {
             }
         }
         buffer.remove();
+        // Last, so the reply to a tray "Quit" click has long been sent.
+        if let Some(t) = tray {
+            t.shutdown();
+        }
     }
 }
 
@@ -977,6 +1141,17 @@ fn describe_audio_change(old: &RecordSpec, new: &RecordSpec) -> String {
         ));
     }
     parts.join("; ")
+}
+
+/// Cut `s` to at most `max` characters, adding "…" if cut.
+fn shorten(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
 }
 
 fn human_duration(d: Duration) -> String {

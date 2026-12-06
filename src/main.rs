@@ -15,6 +15,7 @@ mod paths;
 mod process;
 mod recorder;
 mod save;
+mod tray;
 
 use std::process::ExitCode;
 

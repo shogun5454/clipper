@@ -113,6 +113,21 @@ measurement.
   failed / couldn't save, recording stopped (once) → resumed, hotkey unavailable/stopped,
   CPU encoding, encoder fallback, missing audio (once per device), startup failure
   (including config errors).
+- `tray.rs`: ksni StatusNotifierItem (async-io runtime, blocking API). It only forwards
+  `Action`s (Save / OpenFolder / EditConfig / Quit) as `Event::Tray`; the daemon does the
+  work and pushes a `View` (recording?, status line, hotkey) via `refresh_tray()` after
+  recorder events and every housekeeping tick. `TrayHandle::set` skips unchanged views, so
+  D-Bus is quiet once the buffer is full. `assume_sni_available(true)`: no panel yet
+  (autostart race) → the icon appears when one starts. The icon is drawn in code (`dot_icon`:
+  red = recording with something to save, grey = starting/down), in 16–48 px.
+  Shut down LAST in `Daemon::shutdown`, so the reply to the panel's "Quit" click goes out.
+  Open folder / Edit config use `xdg-open` (missing → notification with the xbps command;
+  non-zero exit → notification).
+  Test without clicking: `dbus-send` to `org.kde.StatusNotifierItem-<pid>-1`
+  (`/StatusNotifierItem` properties, `/MenuBar` `com.canonical.dbusmenu.GetLayout` / `Event`
+  `clicked`). **Beware:** with xdg-utils installed, clicking Open/Edit opens real windows
+  on the user's screen. Close them afterwards with `_NET_CLOSE_WINDOW`, never by killing
+  `Thunar --daemon`.
 - `paths.rs`: config file, tmpfs buffer dir, lock file, socket path. `process.rs`: `find_in_path`,
   `run_with_timeout` for one-shot probes.
 
@@ -409,5 +424,13 @@ Record answers to open questions and any design changes here, with dates.
   Release profile is now full LTO + codegen-units=1 + opt-level "s" (2.06 MB).
   Known/accepted: the chime plays through the default sink, so the desktop monitor
   records it into the buffer (as with ShadowPlay).
+- 2026-12-06 (user): tray **left click opens the menu** (`MENU_ON_ACTIVATE`), same as
+  right click; no accidental saves.
+- 2026-12-06 (user): tray icon is a **built-in dot** (red recording / grey otherwise), not
+  a theme icon, so it looks the same on both PCs.
+- 2026-12-06: Milestone 5 done. The menu has a status line (disabled), "Save clip
+  (Super+F10)" (disabled until something is recorded), Open clips folder, Edit config (with
+  a one-time "changes apply after restart" notification), and Quit Clipper. Cost: +0.7 MB
+  RSS, +2 threads, ~0.07% CPU when idle. Release binary 2.78 MB (ksni added ~0.7 MB).
 - 2026-12-06: Save sound: use the freedesktop camera-shutter if installed, else a short
   sound bundled in the binary (no extra package needed).
