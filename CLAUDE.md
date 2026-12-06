@@ -351,5 +351,18 @@ Record answers to open questions and any design changes here, with dates.
 - 2026-12-06: Milestone 2 done (save + IPC + audio following). Concurrent saves are
   allowed (unique names). A save during startup or while recording is down gives a clear
   error. A save with < buffer_seconds available succeeds, with a "only N s" note.
+- 2026-12-06 (user): **clip names include the focused window's title**:
+  `clip_YYYY-MM-DD_HH-MM-SS_<Title>.mp4`. Read `_NET_ACTIVE_WINDOW` → `_NET_WM_NAME`
+  (UTF-8), falling back to `WM_NAME`, at save time. Sanitise to `[A-Za-z0-9._-]` (other
+  characters → `_`, runs collapsed, trimmed) and cut to ~40 chars. No window/title → the
+  plain spec name. Do it with the hotkey milestone (needs the X connection). Not in test
+  mode.
+- 2026-12-06 (user): "Clip saved" notification is **plain** (no action buttons).
+- 2026-12-06 (user): hotkey **ignores presses for 5 s after a save** (covers key-repeat
+  and accidental double taps). This applies to the hotkey only; `clipper save` from the
+  CLI/tray is not debounced.
+- 2026-12-06 (user): add **`clipper autostart on|off`** (plus `status`), which writes/removes
+  `~/.config/autostart/clipper.desktop` (`Exec=clipper run`). README still documents
+  `.xinitrc` / WM autostart lines and why it is not a runit service.
 - 2026-12-06: Save sound: use the freedesktop camera-shutter if installed, else a short
   sound bundled in the binary (no extra package needed).
