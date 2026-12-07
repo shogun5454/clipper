@@ -117,9 +117,9 @@ chime and see "Clip saved"; the clip is in `~/Videos/Clips`.
 Click it for: Save clip, Open clips folder, Edit config, Quit Clipper. Hovering shows how
 many seconds are ready.
 
-**Clips** are `clip_YYYY-MM-DD_HH-MM-SS_<window title>.mp4`: H.264 + AAC, 30–32 seconds
-(cut on 2-second keyframes), "fast start" MP4 that plays in browsers and uploads to
-Discord as is. At the default 20 Mbit/s a clip is about 75 MB.
+**Clips** are `clip_YYYY-MM-DD_HH-MM-SS_<window title>.mp4`: H.264 + AAC, 30–31 seconds
+(cut on 1-second keyframes), "fast start" MP4 that plays in browsers and uploads to
+Discord as is. At 1080p60 (20 Mbit/s) a clip is about 75 MB.
 
 **Holding the hotkey** saves one clip; presses within 5 seconds of a hotkey save are
 ignored (so a double tap doesn't make two clips). `clipper save` and the tray aren't
@@ -162,8 +162,8 @@ you save the file.** If something is wrong you get a notification that names the
 | Setting | Default | |
 |---|---|---|
 | `buffer_seconds` | `30` | Length of a saved clip (5–600). RAM use ≈ bitrate × seconds. |
-| `fps` | `60` | Frames per second (1–240). |
-| `bitrate` | `"20M"` | Constant video bitrate, e.g. `"12M"`, `"8000k"`. 20M ≈ 75 MB per 30 s and ~90 MB of RAM. |
+| `fps` | `60` | Frames per second (1–240), or `"auto"` = your monitor's refresh rate (e.g. 144 on a 144 Hz screen; 60 if it can't be read). Capture and encoding use the same rate. |
+| `bitrate` | `"auto"` | Constant video bitrate. `"auto"` scales with resolution and frame rate: 20M at 1080p60, 38.6M at 1080p144, 35.6M at 1440p60, 8.9M at 720p60. Or a fixed value like `"12M"`, `"8000k"` (0.5M–200M). RAM ≈ bitrate × buffer seconds. |
 | `encoder` | `"auto"` | `auto` (nvenc → vaapi → x264, first that works), `nvenc`, `vaapi`, `x264`. A forced encoder that doesn't work on this PC falls back to auto. |
 | `nvenc_lookahead` | `0` | NVIDIA only: rate-control lookahead (0–32 frames). Slightly better quality, costs GPU time. |
 | `nvenc_bframes` | `2` | NVIDIA only: B-frames (0–4). Better quality in motion (~+2 dB); each costs ~57 MB RAM in ffmpeg. |
@@ -172,7 +172,7 @@ you save the file.** If something is wrong you get a notification that names the
 | `output_dir` | `"~/Videos/Clips"` | Where clips go. |
 | `audio_desktop` | `"auto"` | What you hear (default output's monitor), `"none"`, or a source name from `pactl list short sources`. |
 | `audio_mic` | `"auto"` | Default microphone, `"none"`, or a source name. |
-| `mic_volume` | `1.0` | Microphone level in the mix (0.0–4.0). |
+| `mic_volume` | `1.0` | Microphone level in the mix (0.0–4.0). Applies instantly. |
 | `notify` | `true` | Desktop notifications. |
 | `sound` | `true` | Chime when a clip is saved. |
 | `tray` | `true` | Tray icon. |
@@ -183,21 +183,25 @@ default devices: switch to headphones or plug in another mic and it switches too
 
 ## How it works
 
-`ffmpeg` captures the screen (x11grab) and your audio (PulseAudio protocol on PipeWire),
-encodes on the GPU, and writes 2-second MPEG-TS segments to a RAM disk
-(`$XDG_RUNTIME_DIR/clipper`). Clipper deletes segments older than the buffer. Saving
-joins the newest segments without re-encoding into a temporary file in the clips folder
-and renames it into place, so a half-written clip never appears. If ffmpeg crashes or
-stalls, Clipper restarts it (backing off up to 30 s) and tells you once.
+`ffmpeg` captures the screen (x11grab, via MIT-SHM shared memory), encodes on the GPU,
+and writes 1-second MPEG-TS segments to a RAM disk (`$XDG_RUNTIME_DIR/clipper`).
+Clipper itself records the desktop audio and the mic with `parec`, mixes them, and feeds
+ffmpeg one audio stream through a pipe, timed by the same clock as the video. (Letting
+ffmpeg record PulseAudio directly made it skip screen frames: only 25–45 of 60 frames
+per second were real.) Clipper deletes segments older than the buffer. Saving joins the
+newest segments without re-encoding into a temporary file in the clips folder and renames
+it into place, so a half-written clip never appears. If ffmpeg crashes or stalls,
+Clipper restarts it (backing off up to 30 s) and tells you once.
 
-Measured on a GTX 1050 Ti at 1080p60, 20 Mbit/s:
+Measured on a GTX 1050 Ti (1920x1080, desktop audio + mic, every frame captured):
 
-| | |
-|---|---|
-| Clipper daemon | ~5 MB RAM, ~0% CPU |
-| ffmpeg | ~21% of one CPU core; ~385 MB RAM, most of it NVIDIA driver buffers |
-| Replay buffer (RAM disk) | ~90 MB |
-| Saving a 30 s clip | ~0.35 s |
+| | 60 fps, 20M | 144 fps, 38.6M |
+|---|---|---|
+| Clipper daemon | ~5 MB RAM, ~0% CPU | same |
+| ffmpeg | ~18% of one CPU core; ~385 MB RAM, most of it NVIDIA driver buffers | ~50% of one core; ~385 MB |
+| Replay buffer (RAM disk) | ~85 MB | ~155 MB |
+| Saving a 30 s clip | ~0.5 s | |
+| Audio/video sync in clips | within ±5 ms | within ±5 ms |
 | GPU | uses the separate NVENC video engine; game (shader) load is unaffected |
 
 ## Troubleshooting
@@ -219,8 +223,9 @@ Everything works without the tray too.
 **Black or no video.** Clipper records X11 only (not Wayland sessions). Check doctor's
 "Display" section; it test-captures a frame.
 
-**No sound in clips.** `pactl info` must work (pipewire-pulse running). Check doctor's
-"Audio" section, which test-records both sources. If your default input is a monitor of
+**No sound in clips.** `pactl info` must work (pipewire-pulse running), and `parec`
+(package `pulseaudio-utils`) must be installed. Check doctor's "Audio" section, which
+test-records both sources and warns about a device that connects but sends no sound. If your default input is a monitor of
 an output (some setups), set `audio_mic` to your real mic from `pactl list short sources`.
 
 **"Clipper is using CPU encoding".** No GPU encoder passed the test. On NVIDIA: is the

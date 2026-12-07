@@ -99,13 +99,14 @@ pub fn run() -> i32 {
 
     let cfg = check_config(&mut r);
     let ffmpeg = check_ffmpeg(&mut r);
-    let area = check_display(&mut r, &cfg, ffmpeg.as_deref());
+    let (w, h, fps) = check_display(&mut r, &cfg, ffmpeg.as_deref());
+    let params = cfg.video_params(w, h, fps);
     let nodes = check_gpu(&mut r);
-    check_encoders(&mut r, &cfg, ffmpeg.as_deref(), &nodes, area);
-    check_audio(&mut r, &cfg, ffmpeg.as_deref());
+    check_encoders(&mut r, &cfg, ffmpeg.as_deref(), &nodes, (w, h), params);
+    check_audio(&mut r, &cfg);
     check_hotkey(&mut r, &cfg);
     check_desktop(&mut r);
-    check_storage(&mut r, &cfg);
+    check_storage(&mut r, &cfg, params.bitrate_bps);
 
     summary(&r)
 }
@@ -238,9 +239,10 @@ fn ffmpeg_major(version: &str) -> Option<u32> {
 // ---------------------------------------------------------------------------- display
 
 /// Returns the recording size (width, height) to test encoders with.
-fn check_display(r: &mut Report, cfg: &Config, ffmpeg: Option<&Path>) -> (u32, u32) {
+/// Returns the recording (width, height, fps) as the daemon would choose them.
+fn check_display(r: &mut Report, cfg: &Config, ffmpeg: Option<&Path>) -> (u32, u32, u32) {
     r.section("Display (X11)");
-    let fallback = (1920, 1080);
+    let fallback = (1920, 1080, cfg.resolve_fps(None).0);
     let info = match display::query() {
         Ok(i) => i,
         Err(e) => {
@@ -254,10 +256,30 @@ fn check_display(r: &mut Report, cfg: &Config, ffmpeg: Option<&Path>) -> (u32, u
         }
     };
     let area = info.capture_area();
+    let hz = area.refresh_hz.map_or_else(
+        || "unknown refresh rate".to_string(),
+        |hz| format!("{hz:.2} Hz"),
+    );
     r.ok(format!(
-        "DISPLAY={}, recording monitor {} at {}x{} (+{},{})",
+        "DISPLAY={}, recording monitor {} at {}x{} {hz} (+{},{})",
         info.display, area.name, area.width, area.height, area.x, area.y
     ));
+    let (fps, fps_note) = cfg.resolve_fps(area.refresh_hz);
+    match (cfg.fps, fps_note) {
+        (_, Some(note)) => r.warn(note, None),
+        (crate::config::Fps::Auto, None) => r.ok(format!("fps = \"auto\": recording at {fps} fps")),
+        (crate::config::Fps::Fixed(n), None) => {
+            if let Some(hz) = area.refresh_hz {
+                if f64::from(n) > hz + 1.0 {
+                    r.info(format!(
+                        "fps = {n} is higher than the monitor's {hz:.0} Hz: every frame \
+                         beyond that is a duplicate (bigger files, no smoother video); \
+                         fps = \"auto\" matches the monitor"
+                    ));
+                }
+            }
+        }
+    }
     if info.monitors.len() > 1 {
         r.info(format!(
             "{} monitors found; v0.1 records only the primary one ({})",
@@ -316,7 +338,7 @@ fn check_display(r: &mut Report, cfg: &Config, ffmpeg: Option<&Path>) -> (u32, u
             Err(e) => r.fail(format!("screen capture (x11grab) failed: {e:#}"), None),
         }
     }
-    (out_w, out_h)
+    (out_w, out_h, fps)
 }
 
 // ---------------------------------------------------------------------------- GPU
@@ -530,11 +552,17 @@ fn check_encoders(
     ffmpeg: Option<&Path>,
     nodes: &[RenderNode],
     (w, h): (u32, u32),
+    p: encoder::VideoParams,
 ) {
-    let p = cfg.video_params();
     r.section(&format!(
-        "Video encoders (real 1-second test encodes at {w}x{h}, {} fps, {})",
-        p.fps, cfg.bitrate
+        "Video encoders (real 1-second test encodes at {w}x{h}, {} fps, {}{})",
+        p.fps,
+        crate::daemon::format_bitrate(p.bitrate_bps),
+        if cfg.fixed_bitrate().ok().flatten().is_none() {
+            " auto bitrate"
+        } else {
+            ""
+        }
     ));
     let Some(ff) = ffmpeg else {
         r.info("skipped: ffmpeg is missing");
@@ -648,11 +676,11 @@ fn encoder_hint(kind: EncoderKind, why: &str, has_nvidia: bool) -> (bool, Option
 
 // ---------------------------------------------------------------------------- audio
 
-fn check_audio(r: &mut Report, cfg: &Config, ffmpeg: Option<&Path>) {
+fn check_audio(r: &mut Report, cfg: &Config) {
     r.section("Audio (PipeWire / PulseAudio)");
-    if find_in_path("pactl").is_none() {
+    if find_in_path("pactl").is_none() || find_in_path("parec").is_none() {
         r.warn(
-            "pactl is missing, so Clipper can't find your audio devices (video still works)",
+            "pactl/parec are missing, so Clipper can't record audio (video still works)",
             install("pulseaudio-utils"),
         );
         return;
@@ -675,9 +703,9 @@ fn check_audio(r: &mut Report, cfg: &Config, ffmpeg: Option<&Path>) {
     }
 
     let desktop = audio::resolve_desktop(&cfg.audio_desktop, &pi);
-    audio_source(r, ffmpeg, "Desktop audio", &desktop, &pi);
+    audio_source(r, "Desktop audio", &desktop, &pi);
     let mic = audio::resolve_mic(&cfg.audio_mic, &pi);
-    audio_source(r, ffmpeg, "Microphone", &mic, &pi);
+    audio_source(r, "Microphone", &mic, &pi);
     if let Resolved::Found(name) = &mic {
         if pi.source(name).and_then(|s| s.channels()) == Some(1) {
             r.info("the microphone is mono; Clipper puts it in the centre of the stereo mix");
@@ -685,13 +713,7 @@ fn check_audio(r: &mut Report, cfg: &Config, ffmpeg: Option<&Path>) {
     }
 }
 
-fn audio_source(
-    r: &mut Report,
-    ffmpeg: Option<&Path>,
-    label: &str,
-    res: &Resolved,
-    pi: &audio::PulseInfo,
-) {
+fn audio_source(r: &mut Report, label: &str, res: &Resolved, pi: &audio::PulseInfo) {
     match res {
         Resolved::Disabled => r.info(format!("{label}: turned off in config (\"none\")")),
         Resolved::Missing(why) => {
@@ -706,41 +728,22 @@ fn audio_source(
                 }
             }
         }
-        Resolved::Found(name) => {
-            let Some(ff) = ffmpeg else {
-                r.ok(format!("{label}: {name}"));
-                return;
-            };
-            let res = run_with_timeout(
-                Command::new(ff).args([
-                    "-hide_banner",
-                    "-nostdin",
-                    "-loglevel",
-                    "error",
-                    "-f",
-                    "pulse",
-                    "-i",
-                    name,
-                    "-t",
-                    "0.5",
-                    "-f",
-                    "null",
-                    "-",
-                ]),
-                Duration::from_secs(10),
-            );
-            match res {
-                Ok(o) if o.success() => r.ok(format!("{label}: {name} (capture test OK)")),
-                Ok(o) => {
-                    let why = last_meaningful_line(&o.stderr);
-                    let fix = why
-                        .contains("Unknown input format")
-                        .then(|| format!("your ffmpeg lacks PulseAudio input: {INSTALL} ffmpeg6"));
-                    r.warn(format!("{label}: {name}: capture test failed: {why}"), fix);
-                }
-                Err(e) => r.warn(format!("{label}: {name}: capture test failed: {e:#}"), None),
-            }
-        }
+        // Record half a second the way Clipper does (parec).
+        Resolved::Found(name) => match crate::relay::probe(name, 0.5) {
+            Ok(got) if got >= 0.25 => r.ok(format!("{label}: {name} (capture test OK)")),
+            Ok(_) => r.warn(
+                format!(
+                    "{label}: {name}: connected, but no sound arrived in 0.5 s; clips get \
+                     silence from it while it stays like this"
+                ),
+                Some(
+                    "check that the device works (e.g. in pavucontrol's Input Devices tab), \
+                     or pick another one"
+                        .into(),
+                ),
+            ),
+            Err(e) => r.warn(format!("{label}: {name}: capture test failed: {e}"), None),
+        },
     }
 }
 
@@ -879,7 +882,7 @@ fn check_desktop(r: &mut Report) {
 
 // ---------------------------------------------------------------------------- storage
 
-fn check_storage(r: &mut Report, cfg: &Config) {
+fn check_storage(r: &mut Report, cfg: &Config, bitrate_bps: u64) {
     r.section("Storage");
     let out_dir = cfg.output_dir();
     match probe_writable(&out_dir) {
@@ -900,7 +903,7 @@ fn check_storage(r: &mut Report, cfg: &Config) {
     let buf = paths::buffer_dir();
     // Keep buffer + ~2 extra segments + the one being written.
     let seconds = u64::from(cfg.buffer_seconds + 3 * KEYFRAME_SECONDS);
-    let need = (cfg.bitrate_bps() + AUDIO_BPS) / 8 * seconds;
+    let need = (bitrate_bps + AUDIO_BPS) / 8 * seconds;
     let need_mb = need / 1_000_000;
     let existing = existing_ancestor(&buf);
     let fstype = fs_type(&existing).unwrap_or_else(|| "unknown".into());

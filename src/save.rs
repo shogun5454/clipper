@@ -19,6 +19,9 @@ pub struct SaveJob {
     pub segments: Vec<PathBuf>,
     pub duration: f64,
     pub has_audio: bool,
+    /// Seconds the recorded audio lags its timestamps (see `relay::AUDIO_DELAY`); the
+    /// clip shifts it back.
+    pub audio_delay: f64,
     /// Final clip path (unique).
     pub output: PathBuf,
 }
@@ -77,7 +80,12 @@ fn write_clip(job: &SaveJob) -> Result<u64> {
     std::fs::create_dir_all(dir)
         .with_context(|| format!("could not create clips folder {}", dir.display()))?;
     let tmp = temp_path(&job.output);
-    let mut cmd = concat_command(&job.ffmpeg, &job.segments, job.has_audio, &tmp);
+    let mut cmd = concat_command(
+        &job.ffmpeg,
+        &job.segments,
+        job.has_audio.then_some(job.audio_delay),
+        &tmp,
+    );
     let out = match run_with_timeout(&mut cmd, Duration::from_secs(120)) {
         Ok(o) => o,
         Err(e) => {
@@ -110,7 +118,17 @@ pub fn temp_path(output: &Path) -> PathBuf {
 
 /// The ffmpeg command for a save. The MPEG-TS segments of one recorder run have
 /// continuous timestamps, so byte-level `concat:` + stream copy is exact and fast.
-pub fn concat_command(ffmpeg: &Path, segments: &[PathBuf], has_audio: bool, out: &Path) -> Command {
+/// `audio` is None without audio, else how many seconds to shift the audio earlier: the
+/// segments are then read twice (video from one, shifted audio from the other; still a
+/// stream copy). That needs `-copyts`: by default ffmpeg zeroes each input at its own
+/// start, which loses the audio's lead over the first video frame (measured: 88 ms off).
+/// `make_zero` then shifts all streams together so the clip starts at 0.
+pub fn concat_command(
+    ffmpeg: &Path,
+    segments: &[PathBuf],
+    audio: Option<f64>,
+    out: &Path,
+) -> Command {
     let input = format!(
         "concat:{}",
         segments
@@ -120,10 +138,28 @@ pub fn concat_command(ffmpeg: &Path, segments: &[PathBuf], has_audio: bool, out:
             .join("|")
     );
     let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"])
-        .arg(input)
-        .args(["-map", "0", "-c", "copy"]);
-    if has_audio {
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
+    match audio {
+        Some(delay) if delay > 0.0 => {
+            cmd.args(["-copyts", "-i"])
+                .arg(&input)
+                .args(["-itsoffset", &format!("-{delay:.3}"), "-i"])
+                .arg(&input)
+                .args([
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "1:a",
+                    "-avoid_negative_ts",
+                    "make_zero",
+                ]);
+        }
+        _ => {
+            cmd.arg("-i").arg(&input).args(["-map", "0"]);
+        }
+    }
+    cmd.args(["-c", "copy"]);
+    if audio.is_some() {
         // ADTS AAC (as in MPEG-TS) → MP4's AudioSpecificConfig.
         cmd.args(["-bsf:a", "aac_adtstoasc"]);
     }
@@ -239,7 +275,12 @@ mod tests {
             PathBuf::from("/b/s/seg_1.ts"),
             PathBuf::from("/b/s/seg_2.ts"),
         ];
-        let cmd = concat_command(Path::new("ffmpeg"), &segs, true, Path::new("/c/.x.part"));
+        let cmd = concat_command(
+            Path::new("ffmpeg"),
+            &segs,
+            Some(0.0),
+            Path::new("/c/.x.part"),
+        );
         let a: Vec<String> = cmd
             .get_args()
             .map(|s| s.to_string_lossy().into_owned())
@@ -251,8 +292,24 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["-f", "mp4"]));
         assert_eq!(a.last().unwrap(), "/c/.x.part");
 
-        let cmd = concat_command(Path::new("ffmpeg"), &segs, false, Path::new("/c/.x.part"));
+        let cmd = concat_command(Path::new("ffmpeg"), &segs, None, Path::new("/c/.x.part"));
         assert!(!cmd.get_args().any(|s| s == "-bsf:a"));
+
+        // Relay audio: read twice, the audio input shifted 90 ms earlier.
+        let cmd = concat_command(Path::new("ffmpeg"), &segs, Some(0.09), Path::new("/c/x"));
+        let a: Vec<String> = cmd
+            .get_args()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let inputs: Vec<usize> = (0..a.len()).filter(|&i| a[i] == "-i").collect();
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(a[inputs[1] - 2..inputs[1]], ["-itsoffset", "-0.090"]);
+        assert!(a.windows(4).any(|w| w == ["-map", "0:v", "-map", "1:a"]));
+        assert!(a.iter().position(|s| s == "-copyts") < Some(inputs[0]));
+        assert!(a
+            .windows(2)
+            .any(|w| w == ["-avoid_negative_ts", "make_zero"]));
+        assert!(a.windows(2).any(|w| w == ["-bsf:a", "aac_adtstoasc"]));
     }
 
     #[test]

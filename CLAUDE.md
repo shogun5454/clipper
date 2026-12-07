@@ -66,13 +66,23 @@ measurement.
 - `buffer.rs`: segment list parsing, `select_newest` (what a save takes), `prune_plan`.
   This logic is pure and unit-tested. ffmpeg's `-segment_list` csv (rewritten atomically,
   completed segments only) is the source of truth for which segments are finished.
+- `relay.rs`: the audio relay. Clipper runs `parec` for desktop (stereo) and mic (mono),
+  mixes them on a steady 512-frame (10.67 ms) clock and writes f32le stereo into
+  `<buffer>/audio.fifo` (opened O_RDWR|O_NONBLOCK *before* ffmpeg starts, pipe enlarged
+  to 1 MB; 4096-byte writes = PIPE_BUF, atomic; never drops, queues instead). `Feed`
+  (pure, tested) keeps a ~20 ms backlog per source: silence while a device wakes,
+  ±1 frame per chunk for clock drift. ffmpeg numbers the samples; the recorder places
+  sample 0 at the relay's `t0` with `-itsoffset`. Audio content lags its timestamps by
+  `AUDIO_DELAY` (60 ms, measured); `save.rs` shifts it back. A wallclock/sample-clock
+  skew > 0.5 s (suspend) asks the supervisor for a planned restart. `mic_volume` is read
+  live from a shared `MicSettings`.
 - `recorder.rs`: `ffmpeg_args()` (pure, tested) plus the supervisor thread: spawn ffmpeg,
   wait, restart with backoff 1→30 s (reset after 60 s healthy), and graceful stop
   (`q` on stdin → SIGTERM → SIGKILL). `make_spec` is called before every start (so audio
   is re-resolved). `restart()` = failure (SIGKILL, backoff); `reload()` = planned
   (SIGTERM, immediate, logged at info).
 - `daemon.rs`: startup (config, flock single-instance lock, display, encoder detect,
-  audio resolve), signals, and a main loop that wakes once per segment (2 s) to prune and
+  audio resolve), signals, and a main loop that wakes every 2 s (housekeeping) to prune and
   detect stalls (no finished segment for 12 s → kill, supervisor restarts).
 - `ipc.rs`: Unix socket. The client sends one line (`save`/`status`/`quit`); the reply is
   `ok` or `error` on the first line, then a human message. The socket is bound before
@@ -219,12 +229,18 @@ measurement.
      encoding is in use.
   Config can force one: `encoder = "auto" | "nvenc" | "vaapi" | "x264"`.
 - Keyframe every 2 s (`-force_key_frames "expr:gte(t,n_forced*2)"` or a matching GOP) so
-  segments cut cleanly.
+  segments cut cleanly. **Changed 2026-12-07 to 1 s** (`KEYFRAME_SECONDS`), see the log.
+- `fps` may be `"auto"` (RandR refresh rate of the recorded monitor, fallback 60 with a
+  warning). `bitrate = "auto"` (default since 2026-12-07) = 20M × pixels/1080p ×
+  (fps/60)^0.75. ffmpeg gets `-r <fps>` (without it, ffmpeg guesses x11grab's rate from
+  a probe that can't fit one 1080p frame and falls back to 1 MHz → no output at 144).
+- **One clock for all inputs:** `-copyts` + `-itsoffset -<spawn wallclock>` on x11grab;
+  the relay input gets `-itsoffset <t0 - base>`. MPEG-TS adds +1.4 s to everything.
 
 ## Audio
 
-- Desktop (default sink's `.monitor`) + default mic, through ffmpeg's `pulse` input
-  (works with pipewire-pulse). Resolve real names at startup (`pactl get-default-sink`
+- Desktop (default sink's `.monitor`) + default mic. **Since 2026-12-07 captured by
+  Clipper's relay (`parec`), not ffmpeg's `pulse` input** (see `relay.rs` and the log). Resolve real names at startup (`pactl get-default-sink`
   → `<sink>.monitor`, `pactl get-default-source`). Both can be overridden in config.
 - Mix into ONE AAC stereo track (`amix`, ~160 kbps). Mic volume configurable.
   Note: use `amix ... normalize=0` (or equivalent), because by default amix halves each input.
@@ -234,7 +250,7 @@ measurement.
 
 ## Replay buffer
 
-- ffmpeg `segment` muxer writes ~2 s MPEG-TS segments into tmpfs:
+- ffmpeg `segment` muxer writes 1 s MPEG-TS segments (2 s before 2026-12-07) into tmpfs:
   `$XDG_RUNTIME_DIR/clipper/`, else `/dev/shm/clipper-$UID/`. Nothing touches the SSD while
   idle. At 20 Mbps the target RAM is ~80 MB (bitrate × ~32 s).
 - The daemon prunes segments older than buffer length + a small margin.
@@ -354,6 +370,17 @@ HDMI audio), so output switching is a real use case.
 - Concat of 15 segments → 30.02 s MP4 (stream copy, +faststart): 0.29 s. A/V start
   offset 21 ms, keyframes every 2.000 s, and every segment decodes on its own.
 
+## Measurements after the fps work (GTX 1050 Ti, 1080p, desktop + mic, 2026-12-07)
+
+- Real captured frames (ffmpeg dup counter with CFR output; dup≈drop pairs only in the
+  first second): 60 fps 2785 frames in 46 s; 144 fps 3450 in 24 s. Before the relay:
+  60 fps captured 25–45 real fps (≈248/600), 144 fps 15–55%.
+- ffmpeg CPU 17–18% at 60 fps (was ~21% while dropping frames), 50–53% at 144; RSS 385 MB
+  either way (x11grab queue stays 4). Clipper ~0% CPU, 5 MB. NVENC engine 21% / 48%.
+- x11grab alone: interval stdev 0.014 ms at 60, 0.077 ms at 144; no late frames.
+- Clip A/V sync (click test, see log): within ±5 ms at 60 and 144 fps.
+- 30 s buffer → clips of exactly 30.000 s, keyframes 1.000 s apart, save 0.5 s.
+
 ## Out of scope for v0.1 (future ideas)
 
 - Wayland / PipeWire screencast portal capture
@@ -467,3 +494,33 @@ Record answers to open questions and any design changes here, with dates.
   the `video` group as a fallback.
 - 2026-12-06: Save sound: use the freedesktop camera-shutter if installed, else a short
   sound bundled in the binary (no extra package needed).
+- 2026-12-07 (user): new `fps = "auto"` (RandR refresh of the recorded monitor) and
+  `bitrate = "auto"` (sublinear: 20M × pixels/1080p × (fps/60)^0.75, rounded to 0.1M,
+  1M–200M). Defaults: fps stays 60; bitrate default is "auto" (= 20M at 1080p60, so
+  existing setups are unchanged). The user's untouched default config was switched to
+  `bitrate = "auto"`.
+- 2026-12-07 (user request): keyframes/segments every **1 s** (was 2 s). A/B on NVENC
+  1080p60 20M (hard synthetic sources): no PSNR/SSIM loss (21.886→21.889 dB), same size.
+  Clips are 30–31 s.
+- 2026-12-07: x11grab already uses MIT-SHM (XCB shm) in ffmpeg 6.1; nothing to change.
+- 2026-12-07: **pre-existing bug found and fixed: frames were silently dropped.** With
+  ffmpeg's `pulse` inputs, ffmpeg 6.1's single-threaded scheduler stops reading video
+  while audio (the lowest timestamp) waits for data; x11grab's 4-frame queue filled and
+  capture ran at 25–45 fps at "60 fps" (CFR duplicates hid it). Also each input's clock
+  starts at its own first packet and `amix` aligns by sample count, so a mic waking from
+  suspend (~0.3 s) stayed out of sync all run. Bigger queues cost ~8 MB/frame and still
+  failed at 144. Fix: the audio relay (`relay.rs`), `-copyts` with a shared base, and
+  sample-count audio timestamps. Stamping on arrival (`-use_wallclock_as_timestamps`) was
+  tried and measured ~0.4 s off (data waits in the pipe/avio buffer before being read).
+- 2026-12-07: audio delay compensation is done **at save time** (`-copyts`, second
+  `concat:` input with `-itsoffset -0.060`, `-avoid_negative_ts make_zero`). Doing it in
+  the recorder would make ffmpeg hold video back by the same amount (scheduler again).
+  Without `-copyts` in the save, ffmpeg zeroes each input separately and loses the
+  audio's lead over the first frame (measured 88 ms error). Calibration: clicks played
+  into two null sinks (desktop/mic), arrival wallclock from a separate parec, position in
+  the buffer minus the 1.4 s MPEG-TS offset: 58–62 ms, desktop and mic within 2 ms.
+- 2026-12-07 (user): mic noise suppression (RNNoise/nnnoiseless, gate) was prototyped
+  and then **dropped at the user's request** ("skip the noise suppression and just work
+  on frame rate"). No nnnoiseless dependency, no `mic_noise` setting.
+- 2026-12-07: `clipper doctor` tests audio sources with `parec` (what recording uses) and
+  warns when a device connects but sends no sound (seen with a game controller's mic).

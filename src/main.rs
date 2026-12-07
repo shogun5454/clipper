@@ -14,6 +14,7 @@ mod notify;
 mod paths;
 mod process;
 mod recorder;
+mod relay;
 mod save;
 mod tray;
 

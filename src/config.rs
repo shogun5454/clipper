@@ -11,7 +11,7 @@ use crate::paths;
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub buffer_seconds: u32,
-    pub fps: u32,
+    pub fps: Fps,
     pub bitrate: String,
     pub encoder: EncoderPref,
     pub nvenc_lookahead: u32,
@@ -31,8 +31,8 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             buffer_seconds: 30,
-            fps: 60,
-            bitrate: "20M".into(),
+            fps: Fps::Fixed(60),
+            bitrate: "auto".into(),
             encoder: EncoderPref::Auto,
             nvenc_lookahead: 0,
             nvenc_bframes: 2,
@@ -56,16 +56,18 @@ pub const DEFAULT_TOML: &str = r#"# Clipper configuration. Lines starting with #
 # wrong, a notification names the setting and the old settings stay in use).
 # `clipper doctor` checks everything.
 
-# How many seconds a saved clip covers. Clips are cut on 2-second keyframes, so a
-# 30-second buffer gives 30-32 second clips. RAM use is about bitrate x seconds.
+# How many seconds a saved clip covers. Clips are cut on 1-second keyframes, so a
+# 30-second buffer gives 30-31 second clips. RAM use is about bitrate x seconds.
 buffer_seconds = 30
 
-# Frames per second to record.
+# Frames per second to record: a number (30, 60, 120, 144...) or "auto" to match the
+# refresh rate of the recorded monitor (falls back to 60 if it can't be read).
 fps = 60
 
-# Video bitrate (constant). "20M" = 20 Mbit/s, about 75 MB per 30 s clip and
-# ~90 MB of RAM for the buffer. Lower it (e.g. "12M") for smaller clips.
-bitrate = "20M"
+# Video bitrate (constant). "auto" = 20 Mbit/s at 1080p60, scaled to the recording size
+# and frame rate (about 39M at 1080p144, 12M at 1080p30). Or a fixed value like "12M".
+# At 20M a 30 s clip is about 75 MB, and the buffer uses ~90 MB of RAM.
+bitrate = "auto"
 
 # Video encoder: "auto" picks the first that works: nvenc (NVIDIA), vaapi (AMD/Intel),
 # x264 (CPU, slowest). Forcing one that doesn't work on this PC falls back to auto.
@@ -176,16 +178,17 @@ impl Config {
                 self.buffer_seconds
             ));
         }
-        if !(1..=240).contains(&self.fps) {
-            p.push(format!(
-                "`fps` must be between 1 and 240 (got {})",
-                self.fps
-            ));
+        if let Fps::Fixed(n) = self.fps {
+            if !(1..=FPS_MAX).contains(&n) {
+                p.push(format!(
+                    "`fps` must be \"auto\" or between 1 and {FPS_MAX} (got {n})"
+                ));
+            }
         }
-        match parse_bitrate(&self.bitrate) {
+        match self.fixed_bitrate() {
             Err(e) => p.push(format!("`bitrate` = {:?} is not valid: {e}", self.bitrate)),
-            Ok(bps) if !(500_000..=200_000_000).contains(&bps) => p.push(format!(
-                "`bitrate` must be between 500k and 200M (got {:?})",
+            Ok(Some(bps)) if !(500_000..=200_000_000).contains(&bps) => p.push(format!(
+                "`bitrate` must be \"auto\" or between 500k and 200M (got {:?})",
                 self.bitrate
             )),
             Ok(_) => {}
@@ -238,15 +241,41 @@ impl Config {
         }
     }
 
-    /// Video bitrate in bits per second (validated in `validate`).
-    pub fn bitrate_bps(&self) -> u64 {
-        parse_bitrate(&self.bitrate).unwrap_or(20_000_000)
+    /// `bitrate`: Ok(None) for "auto", Ok(Some(bps)) for a fixed value.
+    pub fn fixed_bitrate(&self) -> Result<Option<u64>> {
+        if self.bitrate.trim().eq_ignore_ascii_case("auto") {
+            Ok(None)
+        } else {
+            parse_bitrate(&self.bitrate).map(Some)
+        }
     }
 
-    pub fn video_params(&self) -> VideoParams {
+    /// The frame rate to record at. `detected_hz` is the recorded monitor's refresh rate
+    /// (None if unknown). Returns (fps, note to log if "auto" couldn't be honoured).
+    pub fn resolve_fps(&self, detected_hz: Option<f64>) -> (u32, Option<String>) {
+        match self.fps {
+            Fps::Fixed(n) => (n, None),
+            Fps::Auto => match detected_hz {
+                Some(hz) if hz >= 1.0 => (fps_from_refresh(hz), None),
+                _ => (
+                    FPS_FALLBACK,
+                    Some(format!(
+                        "fps = \"auto\": couldn't read the monitor's refresh rate; using {FPS_FALLBACK}"
+                    )),
+                ),
+            },
+        }
+    }
+
+    /// Encoder settings for a recording of `width`x`height` at `fps`.
+    pub fn video_params(&self, width: u32, height: u32, fps: u32) -> VideoParams {
+        let bitrate_bps = match self.fixed_bitrate() {
+            Ok(Some(b)) => b,
+            _ => auto_bitrate(width, height, fps),
+        };
         VideoParams {
-            fps: self.fps,
-            bitrate_bps: self.bitrate_bps(),
+            fps,
+            bitrate_bps,
             nvenc_lookahead: self.nvenc_lookahead,
             nvenc_bframes: self.nvenc_bframes,
         }
@@ -279,6 +308,63 @@ fn toml_error(text: &str, e: &toml::de::Error) -> anyhow::Error {
     }
 }
 
+/// Highest `fps` accepted.
+pub const FPS_MAX: u32 = 240;
+/// Used when `fps = "auto"` can't read the refresh rate.
+pub const FPS_FALLBACK: u32 = 60;
+
+/// `fps` setting: "auto" (monitor refresh rate) or a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fps {
+    Auto,
+    Fixed(u32),
+}
+
+impl<'de> Deserialize<'de> for Fps {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Fps, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Int(i64),
+            Float(#[allow(dead_code)] f64),
+            Text(String),
+        }
+        let bad =
+            || serde::de::Error::custom("`fps` must be \"auto\" or a whole number like 60 or 144");
+        match Raw::deserialize(d).map_err(|_| bad())? {
+            Raw::Int(n) => u32::try_from(n).map(Fps::Fixed).map_err(|_| bad()),
+            Raw::Float(_) => Err(bad()),
+            Raw::Text(t) if t.trim().eq_ignore_ascii_case("auto") => Ok(Fps::Auto),
+            Raw::Text(t) => t.trim().parse().map(Fps::Fixed).map_err(|_| bad()),
+        }
+    }
+}
+
+impl std::fmt::Display for Fps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fps::Auto => write!(f, "auto"),
+            Fps::Fixed(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+/// A monitor refresh rate → recording fps: 59.94 → 60, 143.98 → 144, capped at FPS_MAX.
+pub fn fps_from_refresh(hz: f64) -> u32 {
+    (hz.round() as u32).clamp(1, FPS_MAX)
+}
+
+/// `bitrate = "auto"`: 20 Mbit/s at 1080p60, proportional to the pixel count and to
+/// fps^0.75 (more frames per second → each frame differs less from the last, so bits per
+/// frame can drop). Rounded to 0.1 Mbit/s, kept within 1..=200 Mbit/s.
+pub fn auto_bitrate(width: u32, height: u32, fps: u32) -> u64 {
+    const BASE_BPS: f64 = 20_000_000.0;
+    let pixels = f64::from(width) * f64::from(height) / (1920.0 * 1080.0);
+    let rate = (f64::from(fps.max(1)) / 60.0).powf(0.75);
+    let bps = (BASE_BPS * pixels * rate / 100_000.0).round() * 100_000.0;
+    (bps as u64).clamp(1_000_000, 200_000_000)
+}
+
 /// Settings whose change needs a new encoder setup (and a recording restart).
 pub const VIDEO_KEYS: &[&str] = &[
     "buffer_seconds",
@@ -290,7 +376,10 @@ pub const VIDEO_KEYS: &[&str] = &[
     "resolution",
 ];
 /// Settings whose change needs a recording restart (audio is re-resolved on every start).
-pub const AUDIO_KEYS: &[&str] = &["audio_desktop", "audio_mic", "mic_volume"];
+pub const AUDIO_KEYS: &[&str] = &["audio_desktop", "audio_mic"];
+/// Mic settings the audio relay applies while recording (no restart). In test mode
+/// (`--test-source`) the mic volume is part of ffmpeg's command, so it restarts there.
+pub const LIVE_MIC_KEYS: &[&str] = &["mic_volume"];
 
 /// Names of the settings that differ between `a` and `b`, in file order.
 pub fn changed_keys(a: &Config, b: &Config) -> Vec<&'static str> {
@@ -460,7 +549,9 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.buffer_seconds, 45);
         assert_eq!(cfg.encoder, EncoderPref::Vaapi);
-        assert_eq!(cfg.bitrate_bps(), 12_000_000);
+        assert_eq!(cfg.fixed_bitrate().unwrap(), Some(12_000_000));
+        // A fixed bitrate is an override: it doesn't scale.
+        assert_eq!(cfg.video_params(1920, 1080, 144).bitrate_bps, 12_000_000);
         assert_eq!(
             cfg.resolution(),
             Resolution::Fixed {
@@ -508,20 +599,20 @@ mod tests {
     fn changed_keys_and_groups() {
         let a = Config::default();
         let b = Config {
-            fps: 30,
+            fps: Fps::Fixed(30),
             hotkey: "Super+F9".into(),
             mic_volume: 0.5,
             ..Config::default()
         };
         assert_eq!(changed_keys(&a, &b), vec!["fps", "hotkey", "mic_volume"]);
         assert!(changed_keys(&a, &a).is_empty());
-        assert!(VIDEO_KEYS.contains(&"fps") && AUDIO_KEYS.contains(&"mic_volume"));
+        assert!(VIDEO_KEYS.contains(&"fps") && LIVE_MIC_KEYS.contains(&"mic_volume"));
         // Every key is in exactly one place: video, audio, or applied without restart.
         let all = changed_keys(
             &a,
             &Config {
                 buffer_seconds: 31,
-                fps: 1,
+                fps: Fps::Auto,
                 bitrate: "1M".into(),
                 encoder: EncoderPref::X264,
                 nvenc_lookahead: 1,
@@ -538,6 +629,66 @@ mod tests {
             },
         );
         assert_eq!(all.len(), 15);
+    }
+
+    #[test]
+    fn fps_setting_forms() {
+        let fps = |t: &str| Config::parse(t).map(|c| c.fps);
+        assert_eq!(fps("").unwrap(), Fps::Fixed(60), "default unchanged");
+        assert_eq!(fps("fps = 144").unwrap(), Fps::Fixed(144));
+        assert_eq!(fps("fps = \"auto\"").unwrap(), Fps::Auto);
+        assert_eq!(fps("fps = \"AUTO\"").unwrap(), Fps::Auto);
+        assert_eq!(fps("fps = \"120\"").unwrap(), Fps::Fixed(120));
+        for bad in [
+            "fps = 0",
+            "fps = 241",
+            "fps = -5",
+            "fps = 59.94",
+            "fps = \"fast\"",
+            "fps = true",
+        ] {
+            let err = format!("{:#}", fps(bad).unwrap_err());
+            assert!(err.contains("fps"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn fps_resolution() {
+        let auto = Config {
+            fps: Fps::Auto,
+            ..Config::default()
+        };
+        assert_eq!(auto.resolve_fps(Some(143.98)), (144, None));
+        assert_eq!(auto.resolve_fps(Some(59.94)), (60, None));
+        assert_eq!(auto.resolve_fps(Some(500.0)).0, FPS_MAX);
+        let (fps, note) = auto.resolve_fps(None);
+        assert_eq!(fps, 60);
+        assert!(note.unwrap().contains("using 60"));
+        // A fixed fps ignores the monitor.
+        assert_eq!(Config::default().resolve_fps(Some(144.0)), (60, None));
+    }
+
+    #[test]
+    fn bitrate_scaling() {
+        // The anchor: defaults give exactly the old 20M at 1080p60.
+        assert_eq!(auto_bitrate(1920, 1080, 60), 20_000_000);
+        assert_eq!(
+            Config::default().video_params(1920, 1080, 60).bitrate_bps,
+            20_000_000
+        );
+        // fps^0.75: 144 fps → 2.4^0.75 = 1.928 → 38.6M; 30 fps → 0.5^0.75 → 11.9M.
+        assert_eq!(auto_bitrate(1920, 1080, 144), 38_600_000);
+        assert_eq!(auto_bitrate(1920, 1080, 30), 11_900_000);
+        // Linear in pixels: 1440p60 = 1.78x, 720p60 = 0.44x.
+        assert_eq!(auto_bitrate(2560, 1440, 60), 35_600_000);
+        assert_eq!(auto_bitrate(1280, 720, 60), 8_900_000);
+        // Monotonic in fps, and clamped.
+        assert!(auto_bitrate(1920, 1080, 120) < auto_bitrate(1920, 1080, 144));
+        assert_eq!(auto_bitrate(16, 16, 1), 1_000_000);
+        assert_eq!(auto_bitrate(7680, 4320, 240), 200_000_000);
+        // "auto" spelled any way; a bad value is reported.
+        assert!(Config::parse("bitrate = \"Auto\"").is_ok());
+        assert!(Config::parse("bitrate = \"fast\"").is_err());
     }
 
     #[test]

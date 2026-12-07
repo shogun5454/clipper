@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use crate::buffer::Buffer;
 use crate::encoder::{Encoder, VideoParams, KEYFRAME_SECONDS};
 use crate::process::die_with_parent;
+use crate::relay::{self, Relay, SharedMic};
 
 pub const AUDIO_BITRATE: &str = "160k";
 const AUDIO_RATE: &str = "48000";
@@ -37,7 +38,7 @@ pub enum VideoSource {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioSource {
-    /// A PulseAudio/PipeWire source name.
+    /// A PulseAudio/PipeWire source name, captured by the audio relay.
     Pulse(String),
     /// lavfi `sine` at this frequency (test mode).
     Tone(u32),
@@ -54,10 +55,17 @@ pub struct RecordSpec {
     pub output_size: Option<(u32, u32)>,
     pub desktop: Option<AudioSource>,
     pub mic: Option<AudioSource>,
-    pub mic_volume: f64,
+    /// Mic volume / noise mode, read live by the relay (and by the test-mode graph).
+    pub mic_settings: SharedMic,
     pub buffer: Buffer,
     /// How many completed segments ffmpeg keeps in its list file.
     pub list_size: u32,
+    /// Wallclock (Unix seconds) that becomes t=0, for live capture. All inputs then share
+    /// one clock (`-copyts`), so video and audio stay in sync however long each takes to
+    /// start. Set by the supervisor right before each start.
+    pub clock_base: Option<f64>,
+    /// When the relay's first sample was recorded, relative to `clock_base`.
+    pub audio_start: f64,
 }
 
 impl RecordSpec {
@@ -72,21 +80,69 @@ impl RecordSpec {
     pub fn has_audio(&self) -> bool {
         self.desktop.is_some() || self.mic.is_some()
     }
+
+    /// Live audio goes through the relay (one FIFO input); test tones are lavfi inputs.
+    pub fn uses_relay(&self) -> bool {
+        [&self.desktop, &self.mic]
+            .into_iter()
+            .any(|s| matches!(s, Some(AudioSource::Pulse(_))))
+    }
+
+    pub fn fifo_path(&self) -> PathBuf {
+        self.buffer.dir.join("audio.fifo")
+    }
+
+    /// How far the recorded audio lags its timestamps; a save shifts it back.
+    pub fn audio_delay(&self) -> f64 {
+        if self.uses_relay() {
+            relay::AUDIO_DELAY
+        } else {
+            0.0
+        }
+    }
+
+    fn pulse_name(src: &Option<AudioSource>) -> Option<&str> {
+        match src {
+            Some(AudioSource::Pulse(n)) => Some(n),
+            _ => None,
+        }
+    }
 }
 
 /// Build ffmpeg's arguments (without the program name).
 pub fn ffmpeg_args(spec: &RecordSpec) -> Vec<String> {
     // stdin stays open (no -nostdin): we send `q` on it for a clean stop.
     let mut args = strs(&["-hide_banner", "-loglevel", "warning", "-nostats", "-y"]);
+    // One shared wallclock for all inputs instead of ffmpeg zeroing each at its first
+    // packet. `-itsoffset -base` keeps the numbers small (MPEG-TS timestamps wrap at 26 h,
+    // and the keyframe expression counts seconds from 0).
+    let offset = spec.clock_base.map(|b| format!("-{b:.3}"));
+    if offset.is_some() {
+        args.push("-copyts".into());
+    }
+    let clock = |args: &mut Vec<String>| {
+        if let Some(o) = &offset {
+            args.extend(strs(&["-itsoffset", o]));
+        }
+    };
     args.extend(spec.encoder.global_args());
 
     // Input 0: video.
     let fps = spec.video.fps.to_string();
+    clock(&mut args);
     args.extend(video_input_args(&spec.source, &fps));
 
-    // Inputs 1..: audio.
-    for src in [&spec.desktop, &spec.mic].into_iter().flatten() {
-        args.extend(audio_input_args(src));
+    // Input 1: the relay's mix, or 1..2: test tones.
+    if spec.uses_relay() {
+        // ffmpeg numbers the relay's samples from 0: place sample 0 on the shared clock.
+        if spec.clock_base.is_some() {
+            args.extend(strs(&["-itsoffset", &format!("{:.6}", spec.audio_start)]));
+        }
+        args.extend(relay_input_args(&spec.fifo_path()));
+    } else {
+        for src in [&spec.desktop, &spec.mic].into_iter().flatten() {
+            args.extend(audio_input_args(src));
+        }
     }
 
     // Video and audio get *separate* filter graphs: ffmpeg only starts a graph once every
@@ -99,8 +155,21 @@ pub fn ffmpeg_args(spec: &RecordSpec) -> Vec<String> {
         }
     }
     video_chain.push_str(&spec.encoder.video_filter());
-    args.extend(strs(&["-map", "0:v", "-filter:v", &video_chain]));
-    if let Some(audio) = audio_graph(spec) {
+    // `-r` pins the output to the capture rate. Without it ffmpeg must guess x11grab's rate
+    // from probed frames; a 1080p frame (8.3 MB) exceeds the 5 MB probe, the guess fails,
+    // and it falls back to the 1 MHz time base as the frame rate: thousands of duplicated
+    // frames, "Too many packets buffered", no segments (seen at 144 fps).
+    args.extend(strs(&[
+        "-map",
+        "0:v",
+        "-filter:v",
+        &video_chain,
+        "-r",
+        &fps,
+    ]));
+    if spec.uses_relay() {
+        args.extend(strs(&["-map", "1:a"]));
+    } else if let Some(audio) = audio_graph(spec) {
         args.extend(strs(&["-filter_complex", &audio, "-map", "[a]"]));
     }
 
@@ -165,12 +234,22 @@ fn video_input_args(source: &VideoSource, fps: &str) -> Vec<String> {
     }
 }
 
+/// The relay's FIFO: raw 48 kHz stereo float. Timestamps come from the sample count
+/// (the relay writes exactly in real time and never drops), not from arrival times,
+/// which would include however long data sat in the pipe.
+#[rustfmt::skip]
+fn relay_input_args(fifo: &std::path::Path) -> Vec<String> {
+    strs(&[
+        "-thread_queue_size", "64",
+        "-f", "f32le", "-ar", AUDIO_RATE, "-ac", "2", "-i", &fifo.display().to_string(),
+    ])
+}
+
+/// Test-mode audio (lavfi tones). Live sources go through the relay instead.
 #[rustfmt::skip]
 fn audio_input_args(src: &AudioSource) -> Vec<String> {
     match src {
-        AudioSource::Pulse(name) => {
-            strs(&["-thread_queue_size", "1024", "-f", "pulse", "-i", name])
-        }
+        AudioSource::Pulse(_) => Vec::new(),
         AudioSource::Tone(freq) => {
             let s = format!("sine=frequency={freq}:sample_rate={AUDIO_RATE}");
             strs(&["-re", "-f", "lavfi", "-i", &s])
@@ -184,7 +263,7 @@ fn audio_input_args(src: &AudioSource) -> Vec<String> {
 fn audio_graph(spec: &RecordSpec) -> Option<String> {
     // `async=1` pads/trims to keep live audio locked to its timestamps (clock drift, xruns).
     let fmt = format!("aresample=async=1,aformat=sample_fmts=fltp:sample_rates={AUDIO_RATE}:channel_layouts=stereo");
-    let vol = format!("volume={}", spec.mic_volume);
+    let vol = format!("volume={}", relay::lock(&spec.mic_settings).volume);
     match (&spec.desktop, &spec.mic) {
         (None, None) => None,
         (Some(_), None) => Some(format!("[1:a]{fmt}[a]")),
@@ -318,14 +397,7 @@ impl Recorder {
     }
 
     fn kill(&self, reason: &str, planned: bool, sig: libc::c_int) {
-        let mut sh = lock(&self.shared);
-        if let Some(pid) = sh.pid {
-            sh.kill = Some(KillReason {
-                reason: reason.to_string(),
-                planned,
-            });
-            signal(pid, sig);
-        }
+        kill_ffmpeg(&self.shared, reason, planned, sig);
     }
 
     /// Stop gracefully: `q` on stdin, then SIGTERM, then SIGKILL.
@@ -358,7 +430,18 @@ impl Recorder {
     }
 }
 
-fn signal(pid: u32, sig: libc::c_int) {
+fn kill_ffmpeg(shared: &Mutex<Shared>, reason: &str, planned: bool, sig: libc::c_int) {
+    let mut sh = lock(shared);
+    if let Some(pid) = sh.pid {
+        sh.kill = Some(KillReason {
+            reason: reason.to_string(),
+            planned,
+        });
+        signal(pid, sig);
+    }
+}
+
+pub(crate) fn signal(pid: u32, sig: libc::c_int) {
     if let Ok(pid) = libc::pid_t::try_from(pid) {
         // SAFETY: kill(2) has no memory-safety preconditions.
         unsafe {
@@ -369,7 +452,7 @@ fn signal(pid: u32, sig: libc::c_int) {
 
 fn supervise(
     mut make_spec: impl FnMut() -> RecordSpec,
-    shared: &Mutex<Shared>,
+    shared: &Arc<Mutex<Shared>>,
     wake: &Receiver<()>,
     on_event: &dyn Fn(RecEvent),
 ) {
@@ -378,11 +461,36 @@ fn supervise(
         if lock(shared).stopping {
             return;
         }
-        let spec = make_spec();
-        let args = ffmpeg_args(&spec);
-        log::debug!("ffmpeg {}", shell_words(&args));
+        let mut spec = make_spec();
+        if matches!(spec.source, VideoSource::X11 { .. }) {
+            spec.clock_base = Some(unix_now());
+        }
         // Each run starts with an empty buffer, so segments never mix runs.
         spec.buffer.clear();
+        // The audio relay runs exactly as long as this ffmpeg; it starts first so its
+        // start time can go on ffmpeg's command line.
+        let relay = spec.uses_relay().then(|| {
+            let fifo = spec.fifo_path();
+            if let Err(e) = relay::make_fifo(&fifo) {
+                log::warn!("could not create {}: {e}", fifo.display());
+            }
+            let sh = Arc::clone(shared);
+            Relay::start(
+                &fifo,
+                RecordSpec::pulse_name(&spec.desktop),
+                RecordSpec::pulse_name(&spec.mic),
+                Arc::clone(&spec.mic_settings),
+                Box::new(move |why: &str| {
+                    log::warn!("restarting the recording: {why}");
+                    kill_ffmpeg(&sh, why, true, libc::SIGTERM);
+                }),
+            )
+        });
+        if let (Some(r), Some(base)) = (&relay, spec.clock_base) {
+            spec.audio_start = r.t0 - base;
+        }
+        let args = ffmpeg_args(&spec);
+        log::debug!("ffmpeg {}", shell_words(&args));
         {
             let mut sh = lock(shared);
             sh.state = RecState::Starting;
@@ -390,7 +498,7 @@ fn supervise(
         }
         let started = Instant::now();
 
-        let (reason, tail, planned) = match spawn_ffmpeg(&spec.ffmpeg, &args) {
+        let outcome = match spawn_ffmpeg(&spec.ffmpeg, &args) {
             Err(e) => (format!("could not start ffmpeg: {e}"), Vec::new(), false),
             Ok(mut child) => {
                 let pid = child.id();
@@ -436,6 +544,10 @@ fn supervise(
                 }
             }
         };
+        if let Some(r) = relay {
+            r.stop();
+        }
+        let (reason, tail, planned) = outcome;
 
         if lock(shared).stopping {
             return;
@@ -462,6 +574,13 @@ fn supervise(
         }
         backoff = (backoff * 2).min(BACKOFF_MAX);
     }
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 fn spawn_ffmpeg(ffmpeg: &PathBuf, args: &[String]) -> std::io::Result<Child> {
@@ -534,10 +653,19 @@ mod tests {
             output_size: None,
             desktop: Some(AudioSource::Pulse("sink.monitor".into())),
             mic: Some(AudioSource::Pulse("mic".into())),
-            mic_volume: 1.5,
+            mic_settings: Arc::new(Mutex::new(relay::MicSettings { volume: 1.5 })),
             buffer: Buffer::new("/run/user/1000/clipper".into()),
             list_size: 25,
+            clock_base: Some(1_796_597_810.25),
+            audio_start: 0.0125,
         }
+    }
+
+    fn inputs(a: &[String]) -> Vec<&String> {
+        a.windows(2)
+            .filter(|w| w[0] == "-i")
+            .map(|w| &w[1])
+            .collect()
     }
 
     fn pos(a: &[String], s: &str) -> usize {
@@ -554,31 +682,39 @@ mod tests {
     fn x11_nvenc_full_command() {
         let a = ffmpeg_args(&spec(Encoder::Nvenc));
         assert!(!a.contains(&"-nostdin".to_string()));
-        // Inputs in order: x11grab, desktop, mic.
-        let inputs: Vec<&String> = a
-            .windows(2)
-            .filter(|w| w[0] == "-i")
-            .map(|w| &w[1])
-            .collect();
-        assert_eq!(inputs, [":0.0+0,0", "sink.monitor", "mic"]);
+        // Inputs in order: x11grab, then the relay's mix of desktop + mic.
+        assert_eq!(
+            inputs(&a),
+            [":0.0+0,0", "/run/user/1000/clipper/audio.fifo"]
+        );
+        // One shared clock: -copyts, and the same offset right before both inputs.
+        assert!(pos(&a, "-copyts") < pos(&a, "-i"));
+        let offsets: Vec<usize> = (0..a.len()).filter(|&i| a[i] == "-itsoffset").collect();
+        assert_eq!(offsets.len(), 2);
+        assert_eq!(a[offsets[0] + 1], "-1796597810.250");
+        assert!(offsets[0] < pos(&a, "x11grab"));
+        // The relay's samples are counted from 0: sample 0 is 12.5 ms after the base.
+        assert_eq!(a[offsets[1] + 1], "0.012500");
+        assert!(offsets[1] > pos(&a, ":0.0+0,0") && offsets[1] < pos(&a, "f32le"));
+        assert!(!a.contains(&"-use_wallclock_as_timestamps".to_string()));
+        assert_eq!(after(&a, "-ac"), "2");
         assert_eq!(after(&a, "-video_size"), "1920x1080");
         assert_eq!(after(&a, "-framerate"), "60");
         assert_eq!(after(&a, "-draw_mouse"), "1");
         assert_eq!(after(&a, "-filter:v"), "format=bgr0");
         assert_eq!(after(&a, "-map"), "0:v");
         assert_eq!(after(&a, "-thread_queue_size"), "4"); // x11grab's
-        let graph = after(&a, "-filter_complex");
-        assert!(!graph.contains("0:v"), "audio-only graph: {graph}");
-        assert!(graph.ends_with("[a]"), "{graph}");
-        assert!(graph.contains("amix=inputs=2"), "{graph}");
-        assert!(graph.contains("normalize=0"), "{graph}");
-        assert!(graph.contains("[2:a]aresample=async=1"), "{graph}");
-        assert!(graph.contains("volume=1.5[mic]"), "{graph}");
+                                                          // No ffmpeg-side mixing or pulse input any more.
+        assert!(!a.contains(&"-filter_complex".to_string()));
+        assert!(!a.contains(&"pulse".to_string()));
+        assert!(a.windows(2).any(|w| w == ["-map", "1:a"]));
         assert_eq!(after(&a, "-c:v"), "h264_nvenc");
         assert_eq!(after(&a, "-c:a"), "aac");
         assert_eq!(after(&a, "-b:a"), "160k");
         assert_eq!(after(&a, "-f"), "x11grab");
-        assert_eq!(after(&a, "-segment_time"), "2");
+        assert_eq!(after(&a, "-segment_time"), "1");
+        // Output rate pinned to the capture rate (see ffmpeg_args).
+        assert_eq!(after(&a, "-r"), "60");
         assert_eq!(after(&a, "-segment_format"), "mpegts");
         assert_eq!(after(&a, "-segment_list_type"), "csv");
         assert_eq!(after(&a, "-segment_list_size"), "25");
@@ -588,7 +724,7 @@ mod tests {
         );
         assert_eq!(a.last().unwrap(), "/run/user/1000/clipper/seg_%08d.ts");
         // Codec options come after the inputs and before the muxer.
-        assert!(pos(&a, "-c:v") > pos(&a, "-filter_complex"));
+        assert!(pos(&a, "-c:v") > pos(&a, "1:a"));
         assert!(pos(&a, "-c:v") < pos(&a, "segment"));
     }
 
@@ -624,23 +760,27 @@ mod tests {
     #[test]
     fn audio_variants() {
         let mut s = spec(Encoder::Nvenc);
+        // Either source alone still goes through the relay (one input).
         s.mic = None;
-        let a = ffmpeg_args(&s);
-        let g = after(&a, "-filter_complex");
-        assert!(g.ends_with("[1:a]aresample=async=1,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a]"), "{g}");
-        assert!(!g.contains("amix"));
-
+        assert!(s.uses_relay());
+        assert_eq!(inputs(&ffmpeg_args(&s)).len(), 2);
+        assert!(s.audio_delay() > 0.0);
         s.desktop = None;
         s.mic = Some(AudioSource::Pulse("mic".into()));
-        let g = after(&ffmpeg_args(&s), "-filter_complex").to_string();
-        assert!(g.ends_with(",volume=1.5[a]"), "{g}");
+        assert_eq!(RecordSpec::pulse_name(&s.mic), Some("mic"));
+        assert_eq!(inputs(&ffmpeg_args(&s)).len(), 2);
 
+        // No audio at all: no audio input, map or codec; the clock is still shared.
         s.mic = None;
+        assert!(!s.uses_relay());
+        assert_eq!(s.audio_delay(), 0.0);
         let a = ffmpeg_args(&s);
-        assert!(!a.contains(&"[a]".to_string()));
+        assert_eq!(inputs(&a), [":0.0+0,0"]);
         assert!(!a.contains(&"-c:a".to_string()));
+        assert!(!a.contains(&"-filter:a".to_string()));
         assert!(!a.contains(&"-filter_complex".to_string()));
         assert_eq!(after(&a, "-filter:v"), "format=bgr0");
+        assert!(a.contains(&"-copyts".to_string()));
     }
 
     #[test]
@@ -652,7 +792,18 @@ mod tests {
         };
         s.desktop = Some(AudioSource::Tone(440));
         s.mic = Some(AudioSource::Tone(660));
+        s.clock_base = None; // the supervisor only sets it for x11grab
         let a = ffmpeg_args(&s);
+        assert!(!a.contains(&"-copyts".to_string()));
+        assert!(!a.contains(&"-itsoffset".to_string()));
+        assert!(!s.uses_relay());
+        assert_eq!(s.audio_delay(), 0.0);
+        let g = after(&a, "-filter_complex");
+        assert!(
+            g.contains("amix=inputs=2") && g.contains("normalize=0"),
+            "{g}"
+        );
+        assert!(g.contains("volume=1.5[mic]"), "{g}");
         let inputs: Vec<&String> = a
             .windows(2)
             .filter(|w| w[0] == "-i")

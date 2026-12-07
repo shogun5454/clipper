@@ -13,7 +13,9 @@ use crate::process::{last_meaningful_line, run_with_timeout};
 
 /// Seconds between forced keyframes. Segments are cut on keyframes, so this is also the
 /// segment length and the granularity of a saved clip.
-pub const KEYFRAME_SECONDS: u32 = 2;
+/// One second (user request): clips are trimmed to the second, at any fps. Measured on
+/// NVENC 1080p60 20M: no PSNR/SSIM difference vs 2 s (see CLAUDE.md).
+pub const KEYFRAME_SECONDS: u32 = 1;
 
 /// `encoder` setting in the config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -419,8 +421,18 @@ mod tests {
         assert!(has_pair(&a, "-rc", "cbr"));
         assert!(has_pair(&a, "-b:v", "20000000"));
         assert!(has_pair(&a, "-forced-idr", "1"));
-        assert!(has_pair(&a, "-g", "120"));
-        assert!(has_pair(&a, "-force_key_frames", "expr:gte(t,n_forced*2)"));
+        // One keyframe per second at any fps.
+        assert!(has_pair(&a, "-g", "60"));
+        assert!(has_pair(&a, "-force_key_frames", "expr:gte(t,n_forced*1)"));
+    }
+
+    #[test]
+    fn keyframes_every_second_at_any_fps() {
+        for fps in [24, 30, 60, 120, 144, 240] {
+            let a = keyframe_args(fps);
+            assert_eq!(a[1], fps.to_string(), "GOP = 1 s at {fps} fps");
+            assert_eq!(a[3], "expr:gte(t,n_forced*1)");
+        }
     }
 
     #[test]
@@ -445,7 +457,7 @@ mod tests {
         assert!(has_pair(&a, "-c:v", "h264_vaapi"));
         assert!(has_pair(&a, "-rc_mode", "CBR"));
         assert!(has_pair(&a, "-b:v", "12000000"));
-        assert!(has_pair(&a, "-g", "60"));
+        assert!(has_pair(&a, "-g", "30"));
 
         let cpu = Encoder::Vaapi {
             device: "/dev/dri/renderD128".into(),
@@ -464,7 +476,7 @@ mod tests {
         assert!(has_pair(&a, "-preset", "veryfast"));
         assert!(has_pair(&a, "-tune", "zerolatency"));
         assert!(has_pair(&a, "-bufsize", "40000000"));
-        assert!(has_pair(&a, "-g", "120"));
+        assert!(has_pair(&a, "-g", "60"));
     }
 
     #[test]

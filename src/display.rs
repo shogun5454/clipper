@@ -2,11 +2,11 @@
 
 use anyhow::{Context, Result};
 use x11rb::connection::Connection;
-use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::randr::{ConnectionExt as _, ModeFlag, ModeInfo};
 use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, Window};
 use x11rb::rust_connection::RustConnection;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Monitor {
     pub name: String,
     pub x: i32,
@@ -14,6 +14,8 @@ pub struct Monitor {
     pub width: u32,
     pub height: u32,
     pub primary: bool,
+    /// Refresh rate of the monitor's current mode in Hz, if RandR could tell.
+    pub refresh_hz: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +44,7 @@ impl DisplayInfo {
                 width: self.root_width,
                 height: self.root_height,
                 primary: true,
+                refresh_hz: None,
             });
         Monitor {
             width: m.width & !1,
@@ -77,9 +80,16 @@ pub fn query() -> Result<DisplayInfo> {
     };
 
     // RandR is optional: without it we fall back to the root window size.
+    let modes = conn
+        .randr_get_screen_resources_current(root)
+        .ok()
+        .and_then(|c| c.reply().ok());
     if let Ok(cookie) = conn.randr_get_monitors(root, true) {
         if let Ok(reply) = cookie.reply() {
             for m in reply.monitors {
+                let refresh_hz = modes.as_ref().and_then(|res| {
+                    monitor_refresh(&conn, res.config_timestamp, &m.outputs, &res.modes)
+                });
                 let name = conn
                     .get_atom_name(m.name)
                     .ok()
@@ -93,11 +103,55 @@ pub fn query() -> Result<DisplayInfo> {
                     width: m.width.into(),
                     height: m.height.into(),
                     primary: m.primary,
+                    refresh_hz,
                 });
             }
         }
     }
     Ok(info)
+}
+
+/// Refresh rate of a RandR monitor: the current mode of the first of its outputs that is
+/// driving a CRTC.
+fn monitor_refresh(
+    conn: &RustConnection,
+    config_timestamp: u32,
+    outputs: &[u32],
+    modes: &[ModeInfo],
+) -> Option<f64> {
+    outputs.iter().find_map(|&output| {
+        let info = conn
+            .randr_get_output_info(output, config_timestamp)
+            .ok()?
+            .reply()
+            .ok()?;
+        if info.crtc == 0 {
+            return None;
+        }
+        let crtc = conn
+            .randr_get_crtc_info(info.crtc, config_timestamp)
+            .ok()?
+            .reply()
+            .ok()?;
+        modes
+            .iter()
+            .find(|m| m.id == crtc.mode)
+            .and_then(mode_refresh)
+    })
+}
+
+/// Vertical refresh of a mode: dot clock / (htotal × vtotal), corrected for interlaced and
+/// double-scan modes (the same formula `xrandr` uses).
+pub fn mode_refresh(m: &ModeInfo) -> Option<f64> {
+    let mut lines = f64::from(m.vtotal);
+    if m.mode_flags.contains(ModeFlag::DOUBLE_SCAN) {
+        lines *= 2.0;
+    }
+    if m.mode_flags.contains(ModeFlag::INTERLACE) {
+        lines /= 2.0;
+    }
+    let total = f64::from(m.htotal) * lines;
+    (m.dot_clock > 0 && total > 0.0).then(|| f64::from(m.dot_clock) / total)
 }
 
 /// Reads the title of the focused window (for clip names).
@@ -235,7 +289,40 @@ mod tests {
             width: w,
             height: 1080,
             primary,
+            refresh_hz: None,
         }
+    }
+
+    fn mode(dot_clock: u32, htotal: u16, vtotal: u16, flags: u32) -> ModeInfo {
+        ModeInfo {
+            id: 1,
+            width: 1920,
+            height: 1080,
+            dot_clock,
+            hsync_start: 0,
+            hsync_end: 0,
+            htotal,
+            hskew: 0,
+            vsync_start: 0,
+            vsync_end: 0,
+            vtotal,
+            name_len: 0,
+            mode_flags: ModeFlag::from(flags),
+        }
+    }
+
+    #[test]
+    fn refresh_from_mode_timings() {
+        // This PC's HDMI-0 mode (xrandr: 148.5 MHz, 2200 x 1125 → 60.00 Hz).
+        let hz = mode_refresh(&mode(148_500_000, 2200, 1125, 0)).unwrap();
+        assert!((hz - 60.0).abs() < 1e-9, "{hz}");
+        // A typical 1080p144 mode (CVT-RB: 325.08 MHz, 2080 x 1085).
+        let hz = mode_refresh(&mode(325_080_000, 2080, 1085, 0)).unwrap();
+        assert!((hz - 144.0).abs() < 0.1, "{hz}");
+        // Interlaced 1080i: half the lines per field → double the rate.
+        let hz = mode_refresh(&mode(74_250_000, 2200, 1125, 1 << 4)).unwrap();
+        assert!((hz - 60.0).abs() < 1e-9, "{hz}");
+        assert_eq!(mode_refresh(&mode(0, 2200, 1125, 0)), None);
     }
 
     #[test]

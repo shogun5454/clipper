@@ -1,5 +1,6 @@
-//! The replay buffer: ~2 s MPEG-TS segments in a tmpfs directory, written by ffmpeg's
-//! segment muxer, plus the CSV list of *completed* segments that ffmpeg maintains.
+//! The replay buffer: 1 s MPEG-TS segments (one per keyframe) in a tmpfs directory,
+//! written by ffmpeg's segment muxer, plus the CSV list of *completed* segments that
+//! ffmpeg maintains.
 //!
 //! The selection and pruning logic here is pure so it can be unit-tested.
 

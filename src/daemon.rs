@@ -2,7 +2,7 @@
 //!
 //! One main thread owns all state and reacts to [`Event`]s sent by small helper threads
 //! (signals, IPC accept loop, recorder supervisor, audio watcher, save workers). It wakes
-//! at most once per segment (2 s) for housekeeping; otherwise it sleeps.
+//! every 2 s for housekeeping; otherwise it sleeps.
 
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
@@ -25,9 +25,12 @@ use crate::notify::{Level, Notifier};
 use crate::paths;
 use crate::process::find_in_path;
 use crate::recorder::{AudioSource, RecEvent, RecState, RecordSpec, Recorder, VideoSource};
+use crate::relay::{self, MicSettings, SharedMic};
 use crate::save::{self, SaveJob, Saved};
 use crate::tray::{self, TrayHandle};
 
+/// How often the main loop prunes the buffer, checks for stalls and for config edits.
+const HOUSEKEEPING_TICK: Duration = Duration::from_secs(2);
 /// If ffmpeg finishes no segment for this long, it is considered stuck and restarted.
 const STALL_TIMEOUT: Duration = Duration::from_secs(12);
 /// Default size for `--test-source` when `resolution = "auto"`.
@@ -181,9 +184,11 @@ pub fn run(test_source: bool) -> Result<()> {
 
     // The recorder asks for a fresh spec before every ffmpeg start; a config reload
     // swaps what it reads here.
+    let mic_settings: SharedMic = Arc::new(Mutex::new(mic_settings_of(&cfg)));
     let spec_source = Arc::new(Mutex::new(SpecSource {
         template: setup.template.clone(),
         cfg: cfg.clone(),
+        mic: Arc::clone(&mic_settings),
     }));
     let recorder = {
         let src = Arc::clone(&spec_source);
@@ -192,7 +197,9 @@ pub fn run(test_source: bool) -> Result<()> {
         Recorder::start(
             move || {
                 let s = src.lock().unwrap_or_else(|p| p.into_inner());
-                with_audio(&s.template, &s.cfg, test_source, &notifier)
+                let mut spec = with_audio(&s.template, &s.cfg, test_source, &notifier);
+                spec.mic_settings = Arc::clone(&s.mic);
+                spec
             },
             move |e| {
                 let _ = tx.send(Event::Recorder(e));
@@ -254,7 +261,7 @@ fn prepare(cfg: &Config, buffer: &Buffer, test_source: bool, notifier: &Notifier
     let ffmpeg = find_in_path("ffmpeg")
         .context("ffmpeg is not installed (sudo xbps-install -S ffmpeg6); run `clipper doctor`")?;
 
-    let (source, capture) = if test_source {
+    let (source, capture, refresh_hz) = if test_source {
         let (w, h) = match cfg.resolution() {
             Resolution::Fixed { width, height } => (width, height),
             Resolution::Auto => TEST_SIZE,
@@ -266,6 +273,7 @@ fn prepare(cfg: &Config, buffer: &Buffer, test_source: bool, notifier: &Notifier
                 height: h,
             },
             (w, h),
+            None,
         )
     } else {
         let info = display::query()?;
@@ -282,7 +290,7 @@ fn prepare(cfg: &Config, buffer: &Buffer, test_source: bool, notifier: &Notifier
             width: area.width,
             height: area.height,
         };
-        (src, (area.width, area.height))
+        (src, (area.width, area.height), area.refresh_hz)
     };
     let output_size = match cfg.resolution() {
         Resolution::Fixed { width, height } if (width, height) != capture => Some((width, height)),
@@ -290,7 +298,16 @@ fn prepare(cfg: &Config, buffer: &Buffer, test_source: bool, notifier: &Notifier
     };
     let (enc_w, enc_h) = output_size.unwrap_or(capture);
 
-    let params = cfg.video_params();
+    let (fps, fps_note) = cfg.resolve_fps(refresh_hz);
+    if let Some(note) = fps_note {
+        log::warn!("{note}");
+    } else if cfg.fps == config::Fps::Auto {
+        log::info!(
+            "fps = \"auto\": monitor refreshes at {:.2} Hz, recording at {fps} fps",
+            refresh_hz.unwrap_or_default()
+        );
+    }
+    let params = cfg.video_params(enc_w, enc_h, fps);
     let det = encoder::detect(
         &ffmpeg,
         cfg.encoder,
@@ -330,9 +347,14 @@ fn prepare(cfg: &Config, buffer: &Buffer, test_source: bool, notifier: &Notifier
     }
 
     let description = format!(
-        "video: {enc_w}x{enc_h} @ {} fps, {}, {enc}; last {} s kept in {}",
+        "video: {enc_w}x{enc_h} @ {} fps, {}{}, {enc}; last {} s kept in {}",
         params.fps,
-        cfg.bitrate,
+        format_bitrate(params.bitrate_bps),
+        if cfg.fixed_bitrate().ok().flatten().is_none() {
+            " (auto)"
+        } else {
+            ""
+        },
         cfg.buffer_seconds,
         buffer.dir.display()
     );
@@ -344,15 +366,25 @@ fn prepare(cfg: &Config, buffer: &Buffer, test_source: bool, notifier: &Notifier
         output_size,
         desktop: None,
         mic: None,
-        mic_volume: cfg.mic_volume,
+        // Replaced by the daemon's shared settings in every spec it hands out.
+        mic_settings: Arc::new(Mutex::new(mic_settings_of(cfg))),
         buffer: buffer.clone(),
         list_size: cfg.buffer_seconds / KEYFRAME_SECONDS + 6,
+        clock_base: None,
+        audio_start: 0.0,
     };
     Ok(Setup {
         template,
         test_source,
         description,
     })
+}
+
+/// The relay's live mic settings for a config.
+fn mic_settings_of(cfg: &Config) -> MicSettings {
+    MicSettings {
+        volume: cfg.mic_volume as f32,
+    }
 }
 
 /// The template plus freshly resolved audio sources (called before every ffmpeg start).
@@ -432,6 +464,8 @@ struct Daemon {
 struct SpecSource {
     template: RecordSpec,
     cfg: Config,
+    /// Shared with the running audio relay; updated in place on config changes.
+    mic: SharedMic,
 }
 
 impl Daemon {
@@ -442,7 +476,7 @@ impl Daemon {
 
     /// Runs until a signal or `quit`. Returns the client that asked to quit, if any.
     fn event_loop(&mut self, rx: &Receiver<Event>) -> Option<UnixStream> {
-        let tick = Duration::from_secs(u64::from(KEYFRAME_SECONDS));
+        let tick = HOUSEKEEPING_TICK;
         let mut next_housekeeping = Instant::now() + tick;
         loop {
             let now = Instant::now();
@@ -720,7 +754,10 @@ impl Daemon {
         }
         log::info!("config changed: {}", changed.join(", "));
         let video = changed.iter().any(|k| config::VIDEO_KEYS.contains(k));
-        let audio = changed.iter().any(|k| config::AUDIO_KEYS.contains(k));
+        let live_mic = changed.iter().any(|k| config::LIVE_MIC_KEYS.contains(k));
+        // Test tones have the mic volume in ffmpeg's graph: that needs a restart.
+        let audio = changed.iter().any(|k| config::AUDIO_KEYS.contains(k))
+            || (self.setup.test_source && changed.contains(&"mic_volume"));
         if video {
             // Re-detect the encoder etc. for the new settings (~1 s of test encoding).
             match prepare(&new, &self.buffer, self.setup.test_source, &self.notifier) {
@@ -745,6 +782,10 @@ impl Daemon {
             let mut src = self.spec_source.lock().unwrap_or_else(|p| p.into_inner());
             src.template = self.setup.template.clone();
             src.cfg = self.cfg.clone();
+            if live_mic {
+                // The relay picks this up within 10 ms; no restart.
+                *relay::lock(&src.mic) = mic_settings_of(&self.cfg);
+            }
         }
         if video || audio {
             self.recorder
@@ -989,7 +1030,7 @@ impl Daemon {
         let want = f64::from(self.cfg.buffer_seconds);
         let selected = buffer::select_newest(&completed, want);
         if selected.is_empty() {
-            return Err("Nothing recorded yet (the first 2 seconds are still being written). Try again in a moment.".into());
+            return Err("Nothing recorded yet (the first second is still being written). Try again in a moment.".into());
         }
         let duration = buffer::total_duration(selected);
         let short_note = (duration + 0.5 < want).then(|| {
@@ -1024,6 +1065,7 @@ impl Daemon {
                 segments,
                 duration,
                 has_audio: spec.has_audio(),
+                audio_delay: spec.audio_delay(),
                 output,
             },
             short_note,
@@ -1298,6 +1340,20 @@ fn shorten(s: &str, max: usize) -> String {
     }
 }
 
+/// 20000000 → "20M", 38600000 → "38.6M", 800000 → "800k".
+pub fn format_bitrate(bps: u64) -> String {
+    if bps >= 1_000_000 {
+        let m = bps as f64 / 1e6;
+        if (m - m.round()).abs() < 0.05 {
+            format!("{}M", m.round() as u64)
+        } else {
+            format!("{m:.1}M")
+        }
+    } else {
+        format!("{}k", bps / 1000)
+    }
+}
+
 fn human_duration(d: Duration) -> String {
     let s = d.as_secs();
     match s {
@@ -1325,7 +1381,7 @@ mod tests {
         let spec = |d: Option<&str>, m: Option<&str>| RecordSpec {
             ffmpeg: "ffmpeg".into(),
             encoder: crate::encoder::Encoder::X264,
-            video: Config::default().video_params(),
+            video: Config::default().video_params(1920, 1080, 60),
             source: VideoSource::Test {
                 width: 64,
                 height: 64,
@@ -1333,9 +1389,11 @@ mod tests {
             output_size: None,
             desktop: d.map(|n| AudioSource::Pulse(n.into())),
             mic: m.map(|n| AudioSource::Pulse(n.into())),
-            mic_volume: 1.0,
+            mic_settings: Arc::new(Mutex::new(mic_settings_of(&Config::default()))),
             buffer: Buffer::new("/tmp/x".into()),
             list_size: 20,
+            clock_base: None,
+            audio_start: 0.0,
         };
         assert_eq!(
             describe_audio_change(
