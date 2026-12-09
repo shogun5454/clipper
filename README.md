@@ -235,6 +235,22 @@ permission errors on `/dev/dri/renderD*`, add yourself to the `video` group
 (`sudo usermod -aG video $USER`, then log in again). Doctor shows the exact error per
 encoder.
 
+**CPU encoding after the PC woke from sleep (NVIDIA).** If doctor shows
+`cuInit(0) failed -> CUDA_ERROR_UNKNOWN`, CUDA (which NVENC needs) didn't survive
+suspend. The NVIDIA driver only keeps its state across sleep with
+`NVreg_PreserveVideoMemoryAllocations=1`, which is off by default. To fix it, run this
+in Clipper's source folder, then reboot:
+
+```sh
+sudo sh contrib/fix-nvidia-sleep.sh
+```
+
+It reloads `nvidia_uvm`, so GPU encoding works again right away (then restart Clipper).
+It also turns the option on in `/etc/modprobe.d/nvidia-sleep.conf`, rebuilding the
+initramfs if the driver loads from it. The sleep hooks that use the option come with
+the nvidia package. For a one-off fix without the script, run
+`sudo modprobe -r nvidia_uvm && sudo modprobe nvidia_uvm`, or reboot.
+
 **A clip is shorter than 30 s.** The buffer starts over when recording (re)starts: right
 after Clipper starts, after a crash, a config change, or an audio-device switch. The
 notification says how much was available.

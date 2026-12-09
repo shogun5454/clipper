@@ -419,6 +419,53 @@ fn va_driver_present(name: &str) -> bool {
     .any(|d| Path::new(d).join(format!("{name}_drv_video.so")).exists())
 }
 
+/// Will CUDA, and so NVENC, survive suspend? The nvidia packages install sleep hooks
+/// (elogind and zzz) that call nvidia-sleep.sh, but the driver only keeps its state across
+/// sleep with NVreg_PreserveVideoMemoryAllocations=1, which is off by default. Without it
+/// CUDA fails with CUDA_ERROR_UNKNOWN after the PC wakes up (seen 2026-12-09).
+fn check_nvidia_sleep(r: &mut Report) {
+    let preserve = std::fs::read_to_string("/proc/driver/nvidia/params")
+        .ok()
+        .and_then(|t| nvidia_param(&t, "PreserveVideoMemoryAllocations"));
+    if preserve != Some(0) {
+        return; // on, or an older driver without the parameter
+    }
+    let configured = ["/etc/modprobe.d", "/usr/lib/modprobe.d"]
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flatten()
+        .flatten()
+        .any(|e| {
+            std::fs::read_to_string(e.path()).is_ok_and(|t| {
+                t.lines().any(|l| {
+                    !l.trim_start().starts_with('#')
+                        && l.contains("NVreg_PreserveVideoMemoryAllocations=1")
+                })
+            })
+        });
+    if configured {
+        r.info("NVIDIA sleep support is configured and becomes active after the next reboot");
+    } else {
+        r.warn(
+            "GPU encoding (NVENC) stops working after the PC sleeps, so Clipper falls back \
+             to CPU encoding (the driver option PreserveVideoMemoryAllocations is off)",
+            Some(
+                "in Clipper's source folder: `sudo sh contrib/fix-nvidia-sleep.sh`, then \
+                 reboot (README → Troubleshooting)"
+                    .into(),
+            ),
+        );
+    }
+}
+
+/// A numeric value from /proc/driver/nvidia/params ("Name: value" lines).
+fn nvidia_param(params: &str, name: &str) -> Option<u64> {
+    params.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        (k.trim() == name).then(|| v.trim().parse().ok())?
+    })
+}
+
 fn check_gpu(r: &mut Report) -> Vec<RenderNode> {
     r.section("GPU");
     let gpus = pci_gpus();
@@ -435,8 +482,13 @@ fn check_gpu(r: &mut Report) -> Vec<RenderNode> {
         ));
         match g.vendor {
             0x10de => match (g.driver.as_deref(), nvidia_driver_version()) {
-                (Some("nvidia"), Some(v)) => r.ok(format!("NVIDIA proprietary driver {v} loaded")),
-                (Some("nvidia"), None) => r.ok("NVIDIA proprietary driver loaded"),
+                (Some("nvidia"), v) => {
+                    match v {
+                        Some(v) => r.ok(format!("NVIDIA proprietary driver {v} loaded")),
+                        None => r.ok("NVIDIA proprietary driver loaded"),
+                    }
+                    check_nvidia_sleep(r);
+                }
                 _ => {
                     let pkg = nvidia_package(g.device);
                     r.fail(
@@ -658,6 +710,17 @@ fn encoder_hint(kind: EncoderKind, why: &str, has_nvidia: bool) -> (bool, Option
             Some(format!(
                 "the NVIDIA userspace libraries are missing: {INSTALL} nvidia-libs (or nvidia580-libs / nvidia470-libs to match your driver)"
             )),
+        ),
+        // CUDA fails to start: typically after a suspend/resume that didn't go through
+        // NVIDIA's sleep hooks (elogind doesn't run the /etc/zzz.d ones).
+        EncoderKind::Nvenc if why.contains("cuInit") || why.contains("CUDA_ERROR_UNKNOWN") => (
+            true,
+            Some(
+                "CUDA stopped working, usually after the PC woke from sleep. Fix it now with \
+                 `sudo modprobe -r nvidia_uvm && sudo modprobe nvidia_uvm` (or reboot), then \
+                 restart Clipper; README → Troubleshooting shows how to stop it happening"
+                    .into(),
+            ),
         ),
         EncoderKind::Nvenc => (true, Some("check `nvidia-smi`; a reboot after a driver update often fixes this".into())),
         EncoderKind::Vaapi if has_nvidia => (
@@ -985,6 +1048,23 @@ fn df_available(p: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvidia_params() {
+        let p = "EnableMSI: 1\nPreserveVideoMemoryAllocations: 0\nTemporaryFilePath: \"\"\n";
+        assert_eq!(nvidia_param(p, "PreserveVideoMemoryAllocations"), Some(0));
+        assert_eq!(nvidia_param(p, "EnableMSI"), Some(1));
+        assert_eq!(nvidia_param(p, "TemporaryFilePath"), None);
+        assert_eq!(nvidia_param(p, "Missing"), None);
+    }
+
+    #[test]
+    fn cuda_failure_hint_mentions_nvidia_uvm() {
+        let why = "[h264_nvenc @ 0x5] dl_fn->cuda_dl->cuInit(0) failed -> CUDA_ERROR_UNKNOWN: unknown error";
+        let (problem, hint) = encoder_hint(EncoderKind::Nvenc, why, true);
+        assert!(problem);
+        assert!(hint.unwrap().contains("modprobe -r nvidia_uvm"));
+    }
 
     #[test]
     fn ffmpeg_versions() {

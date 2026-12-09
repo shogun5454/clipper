@@ -111,6 +111,7 @@ pub fn last_meaningful_line(stderr: &str) -> String {
         "Error initializing output stream",
         "Nothing was written into output file",
         "Exiting normally",
+        "Error while filtering",
     ];
     stderr
         .lines()
@@ -124,6 +125,16 @@ pub fn last_meaningful_line(stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_ffmpeg_trailer_lines() {
+        // Real ffmpeg 6.1 output when CUDA is broken after a suspend/resume.
+        let err = "[h264_nvenc @ 0x5] dl_fn->cuda_dl->cuInit(0) failed -> CUDA_ERROR_UNKNOWN: unknown error\n\
+                   [vost#0:0/h264_nvenc @ 0x5] Error while opening encoder - maybe incorrect parameters\n\
+                   Error while filtering: Unknown error occurred\n\
+                   [out#0/null @ 0x5] Nothing was written into output file, because ...\n";
+        assert!(last_meaningful_line(err).contains("cuInit(0) failed -> CUDA_ERROR_UNKNOWN"));
+    }
 
     #[test]
     fn finds_sh_in_path() {

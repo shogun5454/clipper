@@ -524,3 +524,15 @@ Record answers to open questions and any design changes here, with dates.
   on frame rate"). No nnnoiseless dependency, no `mic_noise` setting.
 - 2026-12-07: `clipper doctor` tests audio sources with `parec` (what recording uses) and
   warns when a device connects but sends no sound (seen with a game controller's mic).
+- 2026-12-09: **CPU fallback after suspend (NVIDIA).** After 3 suspends, NVENC failed:
+  `cuInit(0) failed -> CUDA_ERROR_UNKNOWN` (cuInit returns 999 even in a bare test
+  program), while nvidia-smi, the libraries and /dev/nvidia-uvm looked fine. The nvidia580
+  package ships elogind (`/usr/libexec/elogind/system-sleep/nvidia.sh`) and zzz hooks
+  that call `nvidia-sleep.sh`, but `NVreg_PreserveVideoMemoryAllocations` was 0.
+  Fix: `contrib/fix-nvidia-sleep.sh` (reload nvidia_uvm now, plus
+  `/etc/modprobe.d/nvidia-sleep.conf` with Preserve=1 and TemporaryFilePath=/var/tmp,
+  rebuilding the initramfs if nvidia.ko is in it). Clipper changes: "Error while
+  filtering" is ffmpeg trailer noise, so the cuInit line is now shown; doctor gives a CUDA
+  hint and warns when Preserve is 0 and not configured. Not added: a second elogind hook
+  (it would run nvidia-sleep.sh twice). Also not added: automatic re-probing of the GPU
+  encoder while on x264 (would be a design change).
